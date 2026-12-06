@@ -54,6 +54,13 @@ local share = {
     questLog    = true,   -- log the quest keepers' state changes (read only; to sync quests in the next step)
     restart     = true,   -- when the host restarts the mission, player 2's game restarts it too
     stance      = true,   -- a copy of the other player's fighter crouches, takes cover and hides like the real one
+    -- The story (1.8.2, see the story section): replayed in the other game only once the two worlds are paired.
+    quests      = true,   -- a quest stage finished in one game is finished in the other (ForceFinishQuest)
+    failure     = true,   -- a lost mission (death screen) in one game brings up the death screen in the other
+    triggers    = true,   -- save points and dialogue triggers one player set off are set off in the other game
+    cutscenes   = true,   -- a cutscene started in one game starts in the other; while it runs, no copies there
+    cutsceneSkip = true,  -- a cutscene one player skips is skipped in the other game too
+    warn        = true,   -- player 2 is warned when an enemy in the host's game notices one of their fighters
     -- F5 hands the host's selected fighters to player 2 (one shared squad, the host's). Off since 1.8.1: each player
     -- leads their own squad, and F5 is only the game's quick save. The join mode always hands fighters over.
     squad       = false,
@@ -761,12 +768,18 @@ function pose.of(actor)
         elseif ok and math.type(value) then values[index] = tostring(math.floor(value))
         else values[index] = "-" end
     end
+    -- 1.8.2: the walking speed goes with it (not logged as a pose change). The copy walked at its own speed while
+    -- the real fighter sneaked, ran to catch up and stopped, and the host's enemies noticed it again and again.
+    local speed = "-"
+    pcall(function() speed = tostring(math.floor(actor.CharacterMovement.MaxWalkSpeed + 0.5)) end)
+    values[#pose.fields + 1] = speed
     return values
 end
+-- Six values from 1.8.1, seven (with the speed) from 1.8.2.
 function pose.parse(text)
     local values = {}
     for value in text:gmatch("%S+") do values[#values + 1] = value end
-    return #values == #pose.fields and values or nil
+    return #values >= #pose.fields and values or nil
 end
 -- "crouched 0 -> 1, HideoutPointState 0 -> 2"
 function pose.changes(before, after)
@@ -799,6 +812,17 @@ function pose.apply(entry, wanted)
         pcall(function() actor:SetActorHiddenInGame(hide) end)
         entry.poseHidden = hide or nil
         done[#done + 1] = hide and "hidden" or "shown"
+    end
+    -- The real fighter's speed and a tenth more, so that the copy catches up without running.
+    local speed = tonumber(wanted[#pose.fields + 1] or "")
+    local current = tonumber(have[#pose.fields + 1] or "")
+    if speed and current and speed > 0 and not pose.failed.speed then
+        local target = math.floor(speed * 1.1 + 0.5)
+        if math.abs(target - current) > 5 then
+            local ok, err = pcall(function() actor.CharacterMovement.MaxWalkSpeed = target end)
+            if not ok then pose.failed.speed = true; log("Copies cannot take the walking speed: " .. tostring(err)) end
+            done[#done + 1] = "speed " .. target .. (ok and "" or " (failed)")
+        end
     end
     return done
 end
@@ -900,7 +924,6 @@ local function resetView(map, sameWorld)
     if not sameWorld then deaths = {} end
 end
 resetView(nil)
-local SPAWNS_PER_SNAPSHOT = 8
 local FRESH_WORLD_SECONDS = 30 -- a mission this young was just restarted here: the host's restart is not repeated
 
 -- An entry whose character is gone (killed and removed, or the level reloaded): forget its local name too,
@@ -1160,7 +1183,7 @@ local function watchTargets()
                                 gap = tostring(math.floor(math.sqrt((here.X - there.X) ^ 2 + (here.Y - there.Y) ^ 2) + 0.5))
                             end)
                             rare("copytarget:" .. value, 5, string.format("Target: copy %s stands %s units from the other player's fighter; pose here %s, there %s (%s)",
-                                value, gap, table.concat(pose.of(entry.actor), " "), entry.wantedPose or "?", table.concat(pose.labels, " ")))
+                                value, gap, table.concat(pose.of(entry.actor), " "), entry.wantedPose or "?", table.concat(pose.labels, " ") .. " speed"))
                         end
                     end
                     if view.targetLogs >= limit then log("Target log limit reached on this map") end
@@ -1695,6 +1718,444 @@ local function watchWorldObjects()
     end
 end
 
+-- --------------------------------------------------------------- story --
+-- The story in mirror mode (1.8.2). Each game writes what happened in it; the other one replays it, but only once
+-- the two worlds are paired (view.settledAt, see readPeerWorld): right after a load the other game may still show
+-- its old world, and in 1.8.1 that old world killed a guard in the fresh one and failed the mission again and again.
+-- Lines in world.txt:
+--   Q <keeper> <active> <completed>   each quest keeper (a quest stage); a stage finished there is finished here
+--   F <count>                          death screens shown in this game: a mission lost there is lost here too
+--   R <trigger>                        save points and dialogue triggers set off in this game
+--   V <sequence> / X <sequence>        cutscenes playing in this game / skipped in it a moment ago
+--   Z <count> <kind>                   saves made in this game (logged on the other side)
+--   W <fighter> <enemy> <s|t>          host: its enemy is suspicious of (s) or after (t) a copy of player 2's fighter
+-- Replayed only what changed after the pairing: what the other game did before it is its own (logged, not replayed).
+local story = { settle = 10, copyDelay = 20, spawnsPerSnapshot = 8, deathScreens = 0, saves = 0, saveKind = "-", saveNames = nil, world = nil,
+    sequences = {}, skips = {}, played = {}, fired = {}, triggerActors = {}, tries = {}, spotted = {}, keyNames = nil,
+    kinds = { ["Q "] = true, ["F "] = true, ["R "] = true, ["V "] = true, ["X "] = true, ["Z "] = true, ["W "] = true },
+    triggerClasses = { BP_SaveTriggerBox_C = { "WasSave" }, BP_DialogueTrigger_C = { "WasPlay", "WasPlayedSeq" } } }
+
+-- A name that ends in a long number was given while playing (a spawned actor): it differs between the two games.
+function story.placed(name) return not name:find("_%d%d%d%d%d%d+$") end
+
+-- The quest keepers of the game state: keys in the order of the game's list, and key -> keeper.
+function story.keepers()
+    local keys, byKey, list = {}, {}, {}
+    local state = gameState()
+    if not state then return keys, byKey end
+    pcall(function()
+        state.QuestKeepers:ForEach(function(_, element)
+            local keeper = element:get()
+            if keeper and keeper:IsValid() then list[#list + 1] = keeper end
+        end)
+    end)
+    for _, keeper in ipairs(list) do
+        local name = fname(keeper)
+        if name then
+            local key = name
+            if not story.placed(name) then
+                local id = "?"
+                pcall(function() id = tostring(math.floor(keeper.Quest.QuestID)) end)
+                key = className(keeper) .. "#" .. id
+            end
+            if not byKey[key] then
+                local active, completed = false, false
+                pcall(function() active = keeper.IsActive == true end)
+                pcall(function() completed = keeper.IsCompleted == true end)
+                byKey[key] = { actor = keeper, name = name, active = active, completed = completed }
+                keys[#keys + 1] = key
+            end
+        end
+    end
+    return keys, byKey
+end
+
+-- Our own fighter that is in the mission: the one a replayed trigger is set off with.
+function story.ownFighter()
+    for _, actor in ipairs(FindAllOf("Character") or {}) do
+        local name = actor:IsValid() and fname(actor)
+        if name and not copyNames[name] and not view.copies[name] and isPartisan(actor) then
+            local activity
+            pcall(function() activity = actor.PartisanActivityState end)
+            if activity == nil or activity == 0 then return actor end
+        end
+    end
+end
+
+-- Save points and dialogue triggers placed in the level: which of them this game set off.
+function story.scanTriggers()
+    local fired, actors = {}, {}
+    for class, fields in pairs(story.triggerClasses) do
+        for _, actor in ipairs(FindAllOf(class) or {}) do
+            local name = actor:IsValid() and fname(actor)
+            if name and story.placed(name) then
+                actors[name] = { actor = actor, class = class, fields = fields }
+                for _, field in ipairs(fields) do
+                    local ok, value = pcall(function() return actor[field] end)
+                    if ok and value == true then fired[name] = true end
+                end
+            end
+        end
+    end
+    return fired, actors
+end
+
+-- Seconds played and the length of a cutscene, if the engine tells (4.24 has both the old float functions and
+-- the frame-time ones); nil when it does not.
+function story.sequenceTime(player)
+    local function seconds(frameTime)
+        return frameTime.Time.FrameNumber.Value * frameTime.Rate.Denominator / frameTime.Rate.Numerator
+    end
+    local position, length
+    pcall(function() position = player:GetPlaybackPosition() end)
+    if type(position) ~= "number" then position = nil; pcall(function() position = seconds(player:GetCurrentTime()) end) end
+    pcall(function() length = player:GetLength() end)
+    if type(length) ~= "number" then length = nil; pcall(function() length = seconds(player:GetDuration()) end) end
+    return type(position) == "number" and position or nil, type(length) == "number" and length or nil
+end
+
+function story.sequencePlayer(actor)
+    local player
+    pcall(function() player = validObject(actor.SequencePlayer) end)
+    return player
+end
+
+-- Cutscenes (level sequences): each start and end is logged; an end well before the cutscene's length is a skip.
+function story.watchSequences(now)
+    story.sequenceActors = {}
+    for _, actor in ipairs(FindAllOf("LevelSequenceActor") or {}) do
+        local name = actor:IsValid() and fname(actor)
+        local player = name and story.sequencePlayer(actor)
+        if player then
+            story.sequenceActors[name] = actor
+            local playing = false
+            pcall(function() playing = player:IsPlaying() == true end)
+            local known = story.sequences[name]
+            if playing then
+                local position, length = story.sequenceTime(player)
+                if not known or not known.playing then
+                    story.sequences[name] = { playing = true, since = now, position = position, length = length }
+                    story.played[name] = true
+                    log(string.format("Cutscene %s started here%s", name, length and string.format(" (%.1f s long)", length) or " (length unknown)"))
+                else
+                    known.position, known.length = position or known.position, length or known.length
+                end
+            elseif known and known.playing then
+                known.playing = false
+                local skipped = known.length and known.position and known.position < known.length - 2
+                if skipped then story.skips[name] = now end
+                log(string.format("Cutscene %s ended here after %d s%s", name, now - known.since,
+                    skipped and string.format(" (skipped at %.1f of %.1f s)", known.position, known.length) or ""))
+            end
+        end
+    end
+end
+
+-- Cutscenes sent as playing: a looping one (a train, a flag) would hide the copies for good, so each is sent for
+-- its length and 5 s more, or for a minute when the length is unknown.
+function story.playingNow(now)
+    local list = {}
+    for name, known in pairs(story.sequences) do
+        if known.playing and now - known.since <= (known.length and known.length + 5 or 60) then list[#list + 1] = name end
+    end
+    return list
+end
+
+-- Saves: the game instance names its current autosave and quick save; a change within a world is a save.
+function story.watchSaves()
+    local instance = validObject(FindFirstOf("Partisans_GameInstance_C"))
+    if not instance then return end
+    local names = {}
+    for _, field in ipairs({ "CurrentAutoSaveName", "CurrentQuickSaveName" }) do
+        local value = "-"
+        pcall(function() value = instance[field]:ToString() end)
+        names[#names + 1] = value ~= "" and value or "-"
+    end
+    local text = table.concat(names, " ")
+    if story.saveNames and story.saveNames ~= text then
+        story.saves = story.saves + 1
+        local before = {}
+        for value in story.saveNames:gmatch("%S+") do before[#before + 1] = value end
+        story.saveKind = before[2] ~= names[2] and "quick" or "auto"
+        log(string.format("Saved here (%s save %d): %s -> %s", story.saveKind, story.saves, story.saveNames, text))
+    end
+    story.saveNames = text
+end
+
+-- Host: its enemies that are suspicious of, or after, a copy of player 2's fighter. Player 2's own enemies are
+-- puppets without senses, so player 2 never sees them notice anyone: this tells it in time (1.8.1: the host's
+-- guard noticed player 2's sneaking Zorin five times, each time 2 s before the alert).
+function story.watchSpotted()
+    local now = os.time()
+    story.keyNames = story.keyNames or { { FName("TargetActor"), "t" }, { FName("SuspiciousTarget"), "s" } }
+    for name, actor in pairs(view.index) do
+        if actor:IsValid() and not view.hiddenByUs[name] and not copyNames[name] and isEnemy(actor) then
+            pcall(function()
+                local blackboard = validObject(actor.Controller.Blackboard)
+                if not blackboard then return end
+                for _, key in ipairs(story.keyNames) do
+                    local target = objectName(blackboard:GetValueAsObject(key[1]))
+                    local source = view.copySource[target]
+                    if source then
+                        rare("spotted:" .. source .. name, 10, string.format("Enemy %s is %s player 2's %s (its copy here): warning player 2",
+                            name, key[2] == "t" and "after" or "suspicious of", source))
+                        story.spotted[source .. " " .. name] = { fighter = source, enemy = name, kind = key[2], at = now }
+                        return
+                    end
+                end
+            end)
+        end
+    end
+end
+
+-- Once a second: cutscenes, saves, triggers this game set off, and the replayed triggers checked.
+function story.watch()
+    if coopMode ~= "mirror" then return end
+    local now = os.time()
+    if story.world ~= view.worldKey then
+        story.world, story.sequences, story.skips, story.played, story.fired, story.tries = view.worldKey, {}, {}, {}, {}, {}
+        story.saveNames, story.spotted, story.firstScan = nil, {}, true
+    end
+    pcall(story.watchSequences, now)
+    pcall(story.watchSaves)
+    story.ticks = (story.ticks or 0) + 1
+    local pending = false
+    for _, try in pairs(story.tries) do pending = pending or not try.checked end
+    if story.ticks % 2 == 1 and not pending then return end -- triggers every 2 s (FindAllOf is not cheap)
+    local fired, actors = story.scanTriggers()
+    story.triggerActors = actors
+    for name in pairs(fired) do
+        if not story.fired[name] then
+            story.fired[name] = true
+            if not story.firstScan then log("Trigger set off here: " .. name .. " (" .. actors[name].class .. ")") end
+        end
+    end
+    story.firstScan = false
+    -- A trigger set off here like in the other game: did it take?
+    for name, try in pairs(story.tries) do
+        if not try.checked and now - try.at >= 3 then
+            try.checked = true
+            log(string.format("Trigger %s (%s) set off like in the other game: %s", name, try.class,
+                fired[name] and "it took" or "no effect (its flag did not change)"))
+        end
+    end
+end
+
+function story.write(lines)
+    if coopMode ~= "mirror" then return end
+    local now = os.time()
+    if share.quests then
+        local keys, byKey = story.keepers()
+        for _, key in ipairs(keys) do
+            lines[#lines + 1] = string.format("Q %s %d %d", key, byKey[key].active and 1 or 0, byKey[key].completed and 1 or 0)
+        end
+    end
+    if share.failure then lines[#lines + 1] = "F " .. story.deathScreens end
+    if share.triggers then for name in pairs(story.fired) do lines[#lines + 1] = "R " .. name end end
+    for _, name in ipairs(story.playingNow(now)) do lines[#lines + 1] = "V " .. name end
+    for name, at in pairs(story.skips) do if now - at <= 5 then lines[#lines + 1] = "X " .. name end end
+    lines[#lines + 1] = "Z " .. story.saves .. " " .. story.saveKind
+    if role == "Host" and share.warn then
+        for key, spot in pairs(story.spotted) do
+            if now - spot.at <= 2 then lines[#lines + 1] = string.format("W %s %s %s", spot.fighter, spot.enemy, spot.kind)
+            else story.spotted[key] = nil end
+        end
+    end
+end
+
+-- One line of the other game's world.txt; false if it is not a story line.
+function story.parse(line, peer)
+    local first = line:sub(1, 2)
+    if not story.kinds[first] then return false end
+    if first == "Q " then
+        local key, active, completed = line:match("^Q (%S+) ([01]) ([01])")
+        if key then peer.quests[key] = { active = active == "1", completed = completed == "1" } end
+    elseif first == "F " then peer.fails = tonumber(line:match("^F (%d+)"))
+    elseif first == "R " then local name = line:match("^R (%S+)"); if name then peer.triggers[name] = true end
+    elseif first == "V " then local name = line:match("^V (%S+)"); if name then peer.sequences[name] = true end
+    elseif first == "X " then local name = line:match("^X (%S+)"); if name then peer.skips[name] = true end
+    elseif first == "Z " then
+        local count, kind = line:match("^Z (%d+) (%S+)")
+        peer.saves, peer.saveKind = tonumber(count), kind
+    elseif first == "W " then
+        local fighter, enemy, kind = line:match("^W (%S+) (%S+) ([st])")
+        if fighter then peer.spotted[#peer.spotted + 1] = { fighter = fighter, enemy = enemy, kind = kind } end
+    end
+    return true
+end
+-- Why no copy of the other player's fighter is shown for now (nil: show it). A fighter that is not in the mission
+-- there (PartisanActivityState 1: Fetisov and Sanek wait at the camp) would be one here: the host's enemies looked
+-- at such copies in 1.8.1.
+function story.holdCopy(wantedPose, peerCutscene, paired)
+    local activity = wantedPose and wantedPose[4]
+    if activity and activity ~= "0" and activity ~= "-" then return "inactive", "not in the mission there (PartisanActivityState " .. activity .. ")" end
+    if peerCutscene then return "cutscene", "a cutscene plays there" end
+    if paired < story.copyDelay then return "young", "its world was seen here " .. paired .. " s ago (mission intro), copies come after " .. story.copyDelay .. " s" end
+end
+function story.newPeer() return { quests = {}, triggers = {}, sequences = {}, skips = {}, spotted = {} } end
+
+function story.deadScreenHere()
+    local screen
+    pcall(function() screen = validObject(gameState().CurrentDeadScreen) end)
+    return screen
+end
+
+-- The other game lost the mission: bring up the death screen here, the way a failed quest does it.
+-- One call only: a second one could stack a second death screen if the first comes up a moment later.
+function story.showDeathScreen()
+    local keys, byKey = story.keepers()
+    local keeper = keys[1] and byKey[keys[1]]
+    if keeper and pcall(function() keeper.actor:CreateDeadScreen() end) then
+        return "the quest keeper's CreateDeadScreen" .. (story.deadScreenHere() and "" or " (not seen yet)")
+    end
+    local ok, err = pcall(function() gameState():CreateDeadScreenWidget() end)
+    if ok then return "the game state's CreateDeadScreenWidget" .. (story.deadScreenHere() and "" or " (not seen yet)") end
+    return nil, tostring(err)
+end
+
+-- What the other game did since the pairing, replayed here. `settled`: the two worlds are paired.
+function story.read(peer, settled)
+    if coopMode ~= "mirror" then return end
+    local now = os.time()
+    -- Player 2: the host's enemy noticed our fighter (copy there).
+    if role ~= "Host" and share.warn then
+        for _, spot in ipairs(peer.spotted) do
+            local who = (spot.fighter:match("^BP_Partisan_([%a]+)_C") or spot.fighter)
+            rare("warned:" .. spot.fighter .. spot.enemy, 6, string.format("The host's %s is %s our %s: warned", spot.enemy,
+                spot.kind == "t" and "after" or "suspicious of", spot.fighter))
+            if (story.warnedAt or 0) + 4 <= now and showEvent then
+                story.warnedAt = now
+                showEvent(spot.kind == "t" and ("Враг хоста атакует твоего бойца: " .. who)
+                    or ("Тебя замечают у хоста: " .. who .. " — уйди из поля зрения врага"))
+            end
+        end
+    end
+    if not settled then return end
+    local base = view.story
+    if not base then
+        -- Paired just now: what the other game did before is its own; only differences are logged.
+        base = { quests = {}, triggers = {}, sequences = {}, skips = {}, fails = peer.fails or 0, saves = peer.saves or 0 }
+        local keys, byKey = story.keepers()
+        local differ = {}
+        for key, quest in pairs(peer.quests) do
+            base.quests[key] = quest.completed
+            local here = byKey[key]
+            if not here then differ[#differ + 1] = key .. " (not here)"
+            elseif here.completed ~= quest.completed then differ[#differ + 1] = key .. (quest.completed and " (done there)" or " (done here)") end
+        end
+        for name in pairs(peer.triggers) do base.triggers[name] = true end
+        for name in pairs(peer.sequences) do base.sequences[name] = true end
+        for name in pairs(peer.skips) do base.skips[name] = true end
+        view.story = base
+        table.sort(differ)
+        log(string.format("Story paired: %d quest stages here, %d there%s", #keys, (function() local n = 0 for _ in pairs(peer.quests) do n = n + 1 end return n end)(),
+            #differ > 0 and ("; not the same: " .. table.concat(differ, ", "):sub(1, 1200)) or ", the same"))
+        return
+    end
+    -- Quest stages finished there since the pairing: finished here too.
+    if share.quests then
+        local byKey
+        for key, quest in pairs(peer.quests) do
+            if quest.completed and not base.quests[key] then
+                base.quests[key] = true
+                if not byKey then _, byKey = story.keepers() end
+                local here = byKey[key]
+                if not here then
+                    log("Quest stage " .. key .. " was finished in the other game; there is no such stage here")
+                elseif here.completed then
+                    log("Quest stage " .. key .. " was finished in the other game and here")
+                else
+                    local ok, err = pcall(function() here.actor:ForceFinishQuest() end)
+                    log("Quest stage " .. key .. " was finished in the other game: " .. (ok and "finished here too" or ("finishing it here failed: " .. tostring(err))))
+                    if ok and showEvent then showEvent("Напарник выполнил этап задания: он засчитан и тебе") end
+                end
+            elseif not quest.completed and base.quests[key] then
+                base.quests[key] = false
+            end
+        end
+    end
+    -- A death screen there: the mission is lost for both. Given a second and a half to come up here by itself
+    -- (the same alert or a quest stage above may bring it).
+    if share.failure and peer.fails and peer.fails > base.fails then
+        base.failSince = base.failSince or now
+        if story.deadScreenHere() then
+            base.fails, base.failSince = peer.fails, nil
+        elseif now - base.failSince >= 2 then
+            base.fails, base.failSince = peer.fails, nil
+            local how, err = story.showDeathScreen()
+            log("The other game lost the mission (death screen there): " .. (how and ("death screen here too, through " .. how) or ("no death screen here: " .. tostring(err))))
+            if how and showEvent then showEvent("Миссия провалена у напарника: она провалена и у тебя") end
+        end
+    end
+    -- Save points and dialogue triggers set off there: set off here with our own fighter.
+    if share.triggers then
+        for name in pairs(peer.triggers) do
+            if not base.triggers[name] then
+                base.triggers[name] = true
+                local here = story.triggerActors[name]
+                if not here or not here.actor:IsValid() then
+                    log("Trigger " .. name .. " was set off in the other game; there is no such trigger here")
+                elseif story.fired[name] then
+                    log("Trigger " .. name .. " was set off in the other game and here")
+                else
+                    local fighter = story.ownFighter()
+                    local ok, err = false, "no own fighter in the mission"
+                    if fighter then ok, err = pcall(function() here.actor:ReceiveActorBeginOverlap(fighter) end) end
+                    story.tries[name] = { at = now, class = here.class }
+                    log(string.format("Trigger %s (%s) was set off in the other game: %s", name, here.class,
+                        ok and ("set off here with " .. tostring(fname(fighter))) or ("cannot set it off here: " .. tostring(err))))
+                end
+            end
+        end
+    end
+    -- Cutscenes: one that starts there starts here (if it did not play here yet); one skipped there is skipped here.
+    for name in pairs(peer.sequences) do
+        if not base.sequences[name] then
+            base.sequences[name] = true
+            local actor = story.sequenceActors and story.sequenceActors[name]
+            local player = actor and actor:IsValid() and story.sequencePlayer(actor)
+            local playing = false
+            if player then pcall(function() playing = player:IsPlaying() == true end) end
+            if not share.cutscenes then
+                log("Cutscene " .. name .. " started in the other game (not replayed: share.cutscenes is off)")
+            elseif not player then
+                log("Cutscene " .. name .. " started in the other game; there is no such cutscene here")
+            elseif story.played[name] or playing then
+                story.played[name] = true
+                log("Cutscene " .. name .. " started in the other game; it " .. (playing and "plays" or "played") .. " here already")
+            else
+                local ok, err = pcall(function() player:Play() end)
+                story.played[name] = ok or nil
+                log("Cutscene " .. name .. " started in the other game: " .. (ok and "started here too" or ("starting it here failed: " .. tostring(err))))
+            end
+        end
+    end
+    for name in pairs(base.sequences) do
+        if not peer.sequences[name] then base.sequences[name] = nil end
+    end
+    for name in pairs(peer.skips) do
+        if not base.skips[name] then
+            base.skips[name] = true
+            local known = story.sequences[name]
+            if share.cutsceneSkip and known and known.playing then
+                local actor = story.sequenceActors and story.sequenceActors[name]
+                local player = actor and actor:IsValid() and story.sequencePlayer(actor)
+                local ok = player and (pcall(function() player:GoToEndAndStop() end) or pcall(function() player:Stop() end))
+                log("Cutscene " .. name .. " was skipped in the other game: " .. (ok and "skipped here too" or "skipping it here failed"))
+                if ok and showEvent then showEvent("Напарник пропустил катсцену: она пропущена и у тебя") end
+            else
+                log("Cutscene " .. name .. " was skipped in the other game" .. (known and known.playing and " (not here: share.cutsceneSkip is off)" or ""))
+            end
+        end
+    end
+    -- Saves made there: logged, a save point is replayed above as a trigger.
+    if peer.saves and peer.saves > base.saves then
+        base.saves = peer.saves
+        log(string.format("The other game saved (%s save %d)%s", tostring(peer.saveKind), peer.saves,
+            peer.saveKind == "quick" and ": a quick save is not repeated here (no way known yet)" or ""))
+    end
+end
+
 -- ------------------------------------------------------------ snapshot --
 -- The bridge carries ASCII only: bytes outside it (a Cyrillic letter in a class name) travel as %XX.
 local function escape(text) return (text:gsub("[\128-\255%%]", function(c) return string.format("%%%02X", c:byte()) end)) end
@@ -1770,6 +2231,7 @@ local function writeWorld()
             if name then lines[#lines + 1] = "O " .. slot .. " " .. name end
         end
     end
+    story.write(lines)
     articyLines(lines)
     local text = escape(table.concat(lines, "\n"))
     if text ~= lastWorld and write(paths.world, text, true) then lastWorld = text end
@@ -1851,7 +2313,7 @@ local function readPeerWorld()
     if view.tick - view.indexedAt >= 8 then reindex(); sweepLeftoverCopies() end
     local classes, entries, killed, hits, damages, articy, poses = {}, {}, {}, {}, {}, {}, {}
     local peerSession, peerSerial, hostAlert, peerShared, hostButton
-    local owners = {}
+    local owners, peer = {}, story.newPeer()
     view.peerMap = nil
     for line in text:gmatch("[^\r\n]+") do
         local first = line:sub(1, 2)
@@ -1886,6 +2348,7 @@ local function readPeerWorld()
         elseif first == "T " then
             local name, values = line:match("^T (%S+) (.+)$")
             if name then poses[name] = pose.parse(values) end
+        elseif story.parse(line, peer) then -- quest stages, death screens, triggers, cutscenes, saves, warnings
         else
             local entry = { line:match("^([PEN]) (%S+) (%-?%d+) (%-?%d+) (%-?%d+) (%-?%d+) ([01]) (%-?%d+) ?(%S*)") }
             if entry[1] then entries[#entries + 1] = entry end
@@ -1897,6 +2360,24 @@ local function readPeerWorld()
     if peerSession and peerSession ~= view.peerSession then
         if view.peerSession then view.lastHit, view.lastDamage, gv.lastIn = 0, 0, 0 end
         view.peerSession, view.hostSerial = peerSession, nil
+    end
+    -- Pairing (1.8.2): right after a load, ours or the other game's, the other side may still show its old world.
+    -- For `story.settle` seconds after this view first saw the other game's world (or saw it enter a new one) no
+    -- kill, hit or damage goes either way and no story step is replayed; copies of its fighters wait a bit longer
+    -- (`story.copyDelay`), the mission intro moves the fighters around (1.8.1: the host's enemies spotted player 2's
+    -- copies at the intro's spot right after a load).
+    if mirrorMode and peerSerial and (peerSerial ~= view.peerSerialSeen or peerSession ~= view.peerSessionSeen) then
+        if view.peerSerialSeen then
+            log(string.format("The other game entered a new world (%s/%d): pairing again", tostring(peerSession), peerSerial))
+        end
+        view.peerSerialSeen, view.peerSessionSeen, view.peerWorldSince = peerSerial, peerSession, os.time()
+        view.settledAt, view.story = nil, nil
+    end
+    local paired = os.time() - (view.peerWorldSince or 0)
+    local settled = not mirrorMode or paired >= story.settle
+    if mirrorMode and settled and not view.settledAt and view.peerWorldSince then
+        view.settledAt = os.time()
+        log(string.format("Paired with the other game's world for %d s: kills, hits and story steps are synced from now on", paired))
     end
     -- The host handed fighters over: from now on this game shows the host's squad with player 2's own fighters.
     -- Off since 1.8.1 (share.squad): each player keeps their own squad, whatever an older host sends.
@@ -1928,7 +2409,12 @@ local function readPeerWorld()
                     log("The host pressed " .. hostButton.fn .. " on its death screen: pressed it here too")
                     if showEvent then showEvent("Хост нажал кнопку на экране смерти: у тебя нажата та же") end
                     -- The load that follows is this game's own: the host's restart is not repeated on top of it.
-                    if not hostButton.fn:find("LoadMenu", 1, true) then view.pressedLikeHost = os.time() end
+                    if not hostButton.fn:find("LoadMenu", 1, true) then
+                        view.pressedLikeHost = os.time()
+                        -- Until the host's game enters its new world, what it sends is the old one: nothing of it
+                        -- is matched here (1.8.1: this game loaded first, matched the old world and killed a guard).
+                        deathButton.awaitSerial, deathButton.awaitSince = view.hostSerial or peerSerial or 0, os.time()
+                    end
                 else
                     log("The host pressed " .. hostButton.fn .. " on its death screen; pressing it here failed: " .. tostring(err))
                 end
@@ -1965,6 +2451,15 @@ local function readPeerWorld()
             end
         end
     end
+    if role ~= "Host" and deathButton.awaitSerial then
+        if (peerSerial and peerSerial > deathButton.awaitSerial) or os.time() - deathButton.awaitSince > 60 then
+            log("The host's game " .. ((peerSerial and peerSerial > deathButton.awaitSerial) and "entered its new world" or "sent no new world for a minute") .. ": matching it")
+            deathButton.awaitSerial = nil
+        else
+            rare("await-host", 5, "Waiting for the host's game to enter its new world: its old one is not matched here")
+            return
+        end
+    end
     -- The host's alert: start each one here once (player 2's own enemies never raise one, they are puppets).
     if role ~= "Host" and mirrorMode and share.alert and hostAlert and sameMap then
         if view.alertSeen == nil then view.alertSeen = hostAlert.active and hostAlert.count - 1 or hostAlert.count end
@@ -1981,7 +2476,10 @@ local function readPeerWorld()
     if mirrorMode and share.enemyDamage and sameMap then
         for _, damage in ipairs(damages) do
             local number, name, amount = damage[1], damage[2], damage[3]
-            if number > view.lastDamage then
+            if number > view.lastDamage and not settled then
+                view.lastDamage = number
+                rare("settle-damage", 5, "Damage from the other game dropped: the two worlds are not paired yet")
+            elseif number > view.lastDamage then
                 view.lastDamage = number
                 local actor
                 if role == "Host" then actor = view.index[name]
@@ -1998,18 +2496,26 @@ local function readPeerWorld()
         end
     end
     if mirrorMode and sameMap then applyArticy(articy) end
-    local stats = { total = 0, synced = 0, engine = 0, missing = 0, hidden = 0, dead = 0, spawned = 0, squad = 0 }
+    if mirrorMode and sameMap then story.read(peer, settled) end
+    local peerCutscene = share.cutscenes and next(peer.sequences) ~= nil
+    local stats = { total = 0, synced = 0, engine = 0, missing = 0, hidden = 0, dead = 0, spawned = 0, squad = 0, waiting = 0 }
     local seen, spawns = {}, 0
     local mirror = coopMode == "mirror"
 
     -- Host, mirror: enemies player 2 killed in its game.
+    if role == "Host" and #killed > 0 and not settled then
+        rare("settle-kills", 5, "Kills from player 2 wait: the two worlds are not paired yet")
+    end
     if role == "Host" then
-        for _, name in ipairs(killed) do
+        for _, name in ipairs(settled and killed or {}) do
             if not view.killsDone[name] then
                 view.killsDone[name] = true
                 local actor = view.index[name]
                 if actor and actor:IsValid() and not deaths[name] then
-                    log("Player 2 killed " .. name .. (killActor(actor) and "" or " (damage failed)"))
+                    applyingRemote = true -- player 2 reported it: its damage is not sent back
+                    local done = killActor(actor)
+                    applyingRemote = false
+                    log("Player 2 killed " .. name .. (done and "" or " (damage failed)"))
                     view.pendingKills[name] = { actor = actor, tick = view.tick }
                 elseif not actor then
                     log("Player 2 killed " .. name .. ", but there is no such character here")
@@ -2032,7 +2538,10 @@ local function readPeerWorld()
     -- Hits on our fighters' copies in the other game: apply them to the real fighters here.
     for _, hit in ipairs(hits) do
         local number, name, damage = hit[1], hit[2], hit[3]
-        if number > view.lastHit then
+        if number > view.lastHit and not settled then
+            view.lastHit = number
+            rare("settle-hit", 5, "A hit from the other game dropped: the two worlds are not paired yet")
+        elseif number > view.lastHit then
             view.lastHit = number
             local actor = view.index[name]
             if actor and actor:IsValid() and not deaths[name] then
@@ -2052,6 +2561,13 @@ local function readPeerWorld()
         -- host's enemies (mirror) or everyone (join). The host only shows player 2's squad.
         local squad = mirror and kind == "P" and not (role == "Host" and shared.on)
         local wanted = sameMap and (squad or (role ~= "Host" and (not mirror or kind == "E")))
+        local holdCode, holdText
+        if wanted and squad and not shared.on then holdCode, holdText = story.holdCopy(poses[name], peerCutscene, paired) end
+        if holdCode then
+            -- Counted, so that the cleanup below runs and removes a copy made before.
+            stats.total, stats.waiting, wanted = stats.total + 1, stats.waiting + 1, false
+            rare("hold:" .. name .. holdCode, 60, "No copy of the other player's " .. name .. " for now: " .. holdText)
+        end
         if wanted then
             stats.total = stats.total + 1
             local key = (squad and "peer:" or "") .. name
@@ -2077,7 +2593,7 @@ local function readPeerWorld()
                     tooMany = count >= MAX_SQUAD_COPIES
                     if tooMany then rare("too-many-squad", 60, "The other player sends more than " .. MAX_SQUAD_COPIES .. " fighters: no more copies are made") end
                 end
-                if not actor and not hostDead and not tooMany and spawns < SPAWNS_PER_SNAPSHOT then
+                if not actor and not hostDead and not tooMany and spawns < story.spawnsPerSnapshot then
                     spawns = spawns + 1
                     actor = makeCopy(key, path, class, x, y, z, yaw)
                     localName, copy = actor and fname(actor), actor ~= nil
@@ -2107,18 +2623,27 @@ local function readPeerWorld()
                 entry.target = { X = x, Y = y, Z = z, Yaw = yaw }
                 entry.moveSent = false
                 local localDead = deaths[entry.localName] or fallen(entry.actor)
-                if hostDead and not entry.own and not entry.killed then
+                if hostDead and not entry.own and not entry.killed and settled then
                     entry.killed, entry.killTick = true, view.tick
-                    killingCopy = entry.copy == true
+                    -- The other game reported it dead: neither a hit on a copy nor damage to an enemy goes back.
+                    -- 1.8.1 sent the damage back as an enemy hit; after a load it killed a fresh guard there.
+                    killingCopy, applyingRemote = entry.copy == true, true
                     local killed = localDead or killActor(entry.actor)
-                    killingCopy = false
+                    killingCopy, applyingRemote = false, false
                     if not killed then dropBody(entry.actor) end
                 elseif entry.killed and not localDead and entry.killTick and view.tick - entry.killTick >= 4 then
                     entry.killTick = nil
                     dropBody(entry.actor) -- the game's damage did not kill it
                 elseif mirror and not hostDead and localDead and not entry.killed and not entry.squad then
-                    if not view.kills[name] then log("Killed the host's " .. name .. " here (local " .. tostring(entry.localName) .. "), telling the host") end
-                    view.kills[name] = true -- player 2 killed it: tell the host
+                    -- A death before the two worlds were paired is this game's own (the mission's script killed a
+                    -- guard at the start in 1.8.1): the host's game decides that one.
+                    if not settled then entry.diedUnpaired = true end
+                    if entry.diedUnpaired then
+                        rare("unpaired:" .. name, 600, "Our " .. tostring(entry.localName) .. " died before the worlds were paired: not telling the host")
+                    else
+                        if not view.kills[name] then log("Killed the host's " .. name .. " here (local " .. tostring(entry.localName) .. "), telling the host") end
+                        view.kills[name] = true -- player 2 killed it: tell the host
+                    end
                 end
                 if hostDead then view.kills[name] = nil; stats.dead = stats.dead + 1 end
                 if entry.copy then stats.spawned = stats.spawned + 1 end
@@ -2138,6 +2663,7 @@ local function readPeerWorld()
                 if entry.wantedPose ~= text and (entry.wantedPose or #done > 0) and (view.copyPoseLogs or 0) < 300 then
                     view.copyPoseLogs = (view.copyPoseLogs or 0) + 1
                     local changes = entry.wantedPose and pose.changes(pose.parse(entry.wantedPose), wanted) or table.concat(wanted, " ")
+                    if changes == "" then changes = "speed " .. tostring(wanted[#pose.fields + 1]) end
                     log(string.format("Copy %s of the other player's %s takes its pose: %s%s", tostring(entry.localName), name,
                         changes, #done > 0 and (" (here: " .. table.concat(done, ", ") .. ")") or ""))
                 end
@@ -2180,9 +2706,9 @@ local function readPeerWorld()
     view.stats = stats
     if view.tick - view.statsLoggedAt >= 40 then
         view.statsLoggedAt = view.tick
-        log(string.format("World (%s) from %s on %s: %d characters, %d synced (%d created here, %d squad), %d by the engine, %d missing, %d dead, %d hidden, %d held",
+        log(string.format("World (%s) from %s on %s: %d characters, %d synced (%d created here, %d squad), %d by the engine, %d missing, %d dead, %d hidden, %d held, %d copies waiting%s",
             coopMode, role == "Host" and "player 2" or "host", shortMap(view.peerMap), stats.total, stats.synced, stats.spawned, stats.squad,
-            stats.engine, stats.missing, stats.dead, stats.hidden, view.held or 0))
+            stats.engine, stats.missing, stats.dead, stats.hidden, view.held or 0, stats.waiting, settled and "" or " (not paired yet)"))
     end
 end
 
@@ -2469,6 +2995,8 @@ do
         if key and key ~= restartWatch.lastScreen then
             local class = className(screen)
             restartLine("Death screen shown: " .. class .. " on " .. shortMap(view.map) .. " (" .. role .. ")")
+            story.deathScreens = story.deathScreens + 1 -- the other game shows its death screen too (share.failure)
+            pcall(writeWorld)
             if not restartWatch.screens[class] then
                 restartWatch.screens[class] = true
                 describeObject("Death screen " .. class, screen, 120)
@@ -2673,7 +3201,16 @@ do
         { "BP_PartisanController_C", { "SetPause", "SetPauseImpl", "TakeLoot", "SelectPartisans", "SelectTargetPoint", "CreateDeadScreenWidget" } },
         { "Core_Character_C", { "Attack", "Fire", "SetUseInteractive" } },
         { "Core_Gate_C", { "ForceOpenDoor", "Open", "GetDoorState" } },
-        { "BP_QuestKeeper_C", { "ForceFinishQuest", "CreateDeadScreen" } },
+        { "BP_QuestKeeper_C", { "ForceFinishQuest", "CreateDeadScreen", "ForceFailQuest", "AddQuest" } },
+        { "BP_QuestSpawner_C", { "SpawnQuestById", "CallQuestComplete", "AddGeneralQuest" } },
+        -- 1.8.2, story: how triggers, dialogues and cutscenes are set off. A function found on "Actor" only means
+        -- that the Blueprint does not override it.
+        { "BP_SaveTriggerBox_C", { "ReceiveActorBeginOverlap", "GetNumLivingPartisans" } },
+        { "BP_DialogueTrigger_C", { "ReceiveActorBeginOverlap" } },
+        { "BP_TagTrigger_C", { "ReceiveActorBeginOverlap" } },
+        { "BP_QuestPlace_C", { "ReceiveActorBeginOverlap", "ExecuteCallQuestKeeper" } },
+        { "BP_NPC_C", { "StartDialogue", "OnDialogueFinished", "ShowDialogueWidget" } },
+        { "LevelSequencePlayer", { "Play", "GoToEndAndStop", "GetPlaybackPosition", "GetLength", "GetCurrentTime", "GetDuration" } },
         { "Partisans_GameState_C", { "CallAlertStarted", "AddSharedExperienceToAllPartisans", "CreateDeadScreenWidget" } },
         { "BP_Interactive_LootActor_C", { "LootWasSpawned" } },
     }
@@ -2787,6 +3324,14 @@ local function worldLoop()
     if worldLoopTicks % 30 == 13 then
         ok, err = pcall(watchTargets)
         if not ok then rare("targets", 30, "Target watch: " .. tostring(err)) end
+    end
+    if worldLoopTicks % 20 == 15 then
+        ok, err = pcall(story.watch)
+        if not ok then rare("story", 30, "Story watch: " .. tostring(err)) end
+    end
+    if worldLoopTicks % 10 == 4 and role == "Host" and coopMode == "mirror" and share.warn then
+        ok, err = pcall(story.watchSpotted)
+        if not ok then rare("spotted", 30, "Spotted watch: " .. tostring(err)) end
     end
     ok, err = pcall(checks.tick)
     if not ok then rare("checks", 60, "Sync check: " .. tostring(err)) end
@@ -3079,7 +3624,8 @@ end
 -- Functions that look like interaction, dialogs, quests or death: what player 2 will forward to the host.
 local functionWords = { "interact", "dialog", "talk", "quest", "task", "objective", "use", "pickup", "loot",
     "die", "death", "dead", "kill", "damage", "alert", "detect", "door", "open",
-    "target", "attack", "shoot", "fire", "aim", "team", "percept", "sense", "squad", "select", "partisan", "enemy" }
+    "target", "attack", "shoot", "fire", "aim", "team", "percept", "sense", "squad", "select", "partisan", "enemy",
+    "save", "load", "overlap", "begin", "trigger", "sequence", "cinematic", "skip", "finish" } -- the story, 1.8.2
 function functionLines(object, limit)
     local lines = {}
     local ok, class = pcall(function() return object:GetClass() end)
@@ -3308,7 +3854,7 @@ if role == "Host" then
         if not ok then log(tostring(err)) end
     end)
     LoopInGameThreadWithDelay(50, worldLoop)
-    log("Loaded 1.8.1 (" .. coopMode .. "). " .. (shared.handsOver() and "F5 hands the selected fighters to player 2 (up to 6). F6 takes them back."
+    log("Loaded 1.8.2 (" .. coopMode .. "). " .. (shared.handsOver() and "F5 hands the selected fighters to player 2 (up to 6). F6 takes them back."
         or "Each player leads their own squad; F5 and F6 are left to the game (F5 is its quick save)."))
 elseif role == "Client" then
     bindControl(controls.move, function() moveToCursor(false) end)
@@ -3337,7 +3883,7 @@ elseif role == "Client" then
         if not ok then log(tostring(err)) end
     end)
     LoopInGameThreadWithDelay(50, worldLoop)
-    log("Loaded 1.8.1 (" .. coopMode .. "). " .. (shared.handsOver() and "Right click sends handed-over fighters to the cursor, Shift+right click adds to the route, 1..6 pick fighters, 0 picks all, Delete stops."
+    log("Loaded 1.8.2 (" .. coopMode .. "). " .. (shared.handsOver() and "Right click sends handed-over fighters to the cursor, Shift+right click adds to the route, 1..6 pick fighters, 0 picks all, Delete stops."
         or "Each player leads their own squad with the game's own controls."))
 else
     error("Unknown second-fighter role")

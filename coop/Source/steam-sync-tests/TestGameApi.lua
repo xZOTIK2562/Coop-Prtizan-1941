@@ -457,6 +457,9 @@ reset()
 local fakeNow = 5000
 local realTime = os.time
 os.time = function() return fakeNow end
+-- 1.8.2: kills, hits, damage and story steps wait until the two worlds are paired (10 s after this side first saw
+-- the other one's world), copies of the other squad 20 s.
+local function pairWorlds() fakeNow = fakeNow + 21; runWorld(6) end
 local alertCalls = {}
 local myState = { IsValid = function() return true end, IsAlertInProgress = false,
     CallAlertStarted = function(_, value) alertCalls[#alertCalls + 1] = value or "none" end }
@@ -493,6 +496,7 @@ start("Client", "mirror")
 local base = "M ?\nC BP_Enemy_C /Game/Chars/BP_Enemy.BP_Enemy_C\nE Enemy_P 100 100 0 0 1 -1 BP_Enemy_C\nS 77 1\nA 0 0 -"
 files["test/peer-world.txt"] = base
 runWorld(45)
+pairWorlds()
 -- Player 2 shoots its puppet of the host's enemy: the hit goes to the host under the host's name.
 hooks[enemyDamageHook]({ get = function() return puppet end }, { get = function() return 30 end })
 runWorld(6)
@@ -624,6 +628,7 @@ myState.IsAlertInProgress = false
 start("Host", "mirror")
 files["test/peer-world.txt"] = "M ?\nS 88 1"
 runWorld(25)
+pairWorlds()
 hooks[enemyDamageHook]({ get = function() return realEnemy end }, { get = function() return 20 end })
 myState.IsAlertInProgress = true
 hooks["/Game/BluePrints/GameModes/Partisans/GameStates/Partisans_GameState.Partisans_GameState_C:CallAlertStarted"]({ get = function() return myState end }, { get = function() return realEnemy end })
@@ -692,6 +697,8 @@ start("Client", "mirror")
 local hostSide = "M ?\nC BP_Partisan_Zorin_C /Game/Chars/BP_Partisan_Zorin.BP_Partisan_Zorin_C\nP Host_Zorin_%d 100 100 0 0 1 -1 BP_Partisan_Zorin_C\nS 91 %d"
 files["test/peer-world.txt"] = hostSide:format(1, 1)
 runWorld(30)
+assert(#copies == 0, "copies made before the worlds were paired long enough (mission intro)")
+pairWorlds()
 assert(#copies == 1, "host squad not shown")
 world.GetAddress = function() return 31 end -- player 2 pressed restart on its own death screen
 runWorld(20)
@@ -699,6 +706,7 @@ fakeNow = fakeNow + 5
 files["test/peer-world.txt"] = hostSide:format(2, 2) -- the host restarted too, a few seconds later
 runWorld(30)
 assert(#restarts == 0, "a mission restarted 5 s ago was restarted again")
+pairWorlds()
 local newest = copies[#copies]
 assert(not newest.hidden and not newest.destroyed and newest.position.X == 100, "the host's fresh squad not shown after matching again")
 for i = 1, #copies - 1 do assert(copies[i].destroyed or copies[i].hidden, "an old copy stayed after matching again") end
@@ -806,6 +814,7 @@ callbacks.DEL()
 assert(files["test/outgoing.txt"] == "cafe 3 X:1", tostring(files["test/outgoing.txt"]))
 files["test/outgoing.txt"] = nil
 -- The host's Zorin died: our Zorin, who follows it, dies too.
+pairWorlds()
 local killedHere = 0
 statics.ApplyPointDamage = function(_, target) if target == ownZorin then killedHere = killedHere + 1 end end
 files["test/peer-world.txt"] = sharedWorld:gsub("H_Zorin_1 100 100 0 0 1", "H_Zorin_1 100 100 0 0 0")
@@ -912,7 +921,7 @@ copies = {}
 controller.SelectedPartisans = { keptZorin }
 start("Host", "mirror")
 assert(callbacks.F5 == nil and callbacks.F6 == nil, "F5/F6 still hand fighters over in mirror mode")
-assert(logged("Loaded 1%.8%.1 %(mirror%)%. Each player leads their own squad"), "mirror load line")
+assert(logged("Loaded 1%.8%.2 %(mirror%)%. Each player leads their own squad"), "mirror load line")
 runWorld(12)
 assert(not files["test/world.txt"]:find("\nY shared", 1, true), files["test/world.txt"])
 ticks[1]()
@@ -925,6 +934,7 @@ start("Client", "mirror")
 files["test/peer-world.txt"] = "M ?\nC BP_Partisan_Zorin_C /Game/Chars/BP_Partisan_Zorin.BP_Partisan_Zorin_C\nS 4100 1\n" ..
     "P H_Zorin_1 100 100 0 0 1 -1 BP_Partisan_Zorin_C\nY shared 3\nO 1 H_Zorin_1"
 runWorld(30)
+pairWorlds()
 assert(#copies == 1 and not guestZorin.stopped, "an older host's shared squad was followed")
 assert(files["test/world.txt"]:find("\nP BP_Partisan_Zorin_C_12 ", 1, true), "own squad not sent: " .. files["test/world.txt"])
 assert(not logged("own fighters now follow"), "shared squad started on player 2")
@@ -962,23 +972,24 @@ copies = {}
 start("Host", "mirror")
 local posed = "M ?\nC BP_Partisan_Zorin_C /Game/Chars/BP_Partisan_Zorin.BP_Partisan_Zorin_C\nS 4200 1\n" ..
     "P Cl_Zorin %d 0 0 0 1 -1 BP_Partisan_Zorin_C\nT Cl_Zorin %s"
-files["test/peer-world.txt"] = posed:format(0, "0 0 0 1 0 0")
+files["test/peer-world.txt"] = posed:format(0, "0 0 0 0 0 0")
 runWorld(12)
+pairWorlds()
 assert(#copies == 1, "the other player's fighter not shown")
 local hiderCopy = copies[1]
-files["test/peer-world.txt"] = posed:format(0, "1 0 2 1 0 0")
+files["test/peer-world.txt"] = posed:format(0, "1 0 2 0 0 0")
 runWorld(12)
 assert(hiderCopy.bIsCrouched == true and hiderCopy.HideoutPointState == 2, "the copy did not take the pose")
 assert(logged("of the other player's Cl_Zorin takes its pose: crouched 0 %-> 1, HideoutPointState 0 %-> 2 %(here: crouch, HideoutPointState 2%)"), "copy pose not logged")
-files["test/peer-world.txt"] = posed:format(0, "1 0 2 1 0 1")
+files["test/peer-world.txt"] = posed:format(0, "1 0 2 0 0 1")
 runWorld(12)
 assert(hiderCopy.hidden == true, "the copy not hidden with the real fighter")
-files["test/peer-world.txt"] = posed:format(0, "0 0 0 1 0 0")
+files["test/peer-world.txt"] = posed:format(0, "0 0 0 0 0 0")
 runWorld(12)
 assert(hiderCopy.bIsCrouched == false and hiderCopy.HideoutPointState == 0 and hiderCopy.hidden == false, "the copy kept the old pose")
 -- The copy's walk ends short of the real fighter (behind the crate): it slides the rest of the way.
 hiderCopy.Controller.MoveToLocation = function() hiderCopy.walkCalls = (hiderCopy.walkCalls or 0) + 1 end
-files["test/peer-world.txt"] = posed:format(300, "1 0 2 1 0 0")
+files["test/peer-world.txt"] = posed:format(300, "1 0 2 0 0 0")
 runWorld(10)
 assert((hiderCopy.walkCalls or 0) >= 1 and hiderCopy.position.X < 1, "the copy did not try to walk first")
 runWorld(40)
@@ -989,11 +1000,264 @@ local watcher = character("BP_Enemy_Kar_1", 3, { "BP_Enemy_Kar_C", "BP_Enemy_C" 
 watcher.CurrentTarget = hiderCopy
 characters[#characters + 1] = watcher
 runWorld(70)
-assert(logged("Target: copy BP_Partisan_Zorin_C_2147300000 stands %d+ units from the other player's fighter; pose here 1 0 2 1 0 0, there 1 0 2 1 0 0"), "copy target detail not logged")
+assert(logged("Target: copy BP_Partisan_Zorin_C_2147300000 stands %d+ units from the other player's fighter; pose here 1 0 2 1 0 0 %-, there 1 0 2 0 0 0 %(crouched TypeState HideoutPointState PartisanActivityState IsBattle hidden speed%)"), "copy target detail not logged")
 statics.BeginDeferredActorSpawnFromClass = poseSpawn
 -- F9 is the game's quick load: the scan moved to F7 and F9 is left to the game.
 assert(callbacks.F7 and not callbacks.F9, "the scan still on F9")
+-- 1.8.2: right after a load the other game may still show its old world (1.8.1: player 2's game loaded first, took
+-- the host's old world, killed a guard there and sent that kill back as damage, which killed the guard in the host's
+-- fresh world and failed the mission again and again). Nothing dies, gets hit or is reported before the two worlds
+-- are paired, and a death the other game reported is not sent back to it as damage.
+reset(); printed = {}
+local guard = character("Guard_1", 3, { "BP_Enemy_C" }, 500, 500)
+local guard2 = character("Guard_2", 3, { "BP_Enemy_C" }, 900, 900)
+characters = { character("BP_Partisan_Zorin_C_20", 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" }, 0, 0), guard, guard2 }
+copies = {}
+damaged = {}
+statics.ApplyPointDamage = function(_, target, amount)
+    damaged[#damaged + 1] = { target, amount }
+    if hooks[enemyDamageHook] then hooks[enemyDamageHook]({ get = function() return target end }, { get = function() return amount end }) end
+end
+start("Client", "mirror")
+local oldWorld = "M ?\nC BP_Enemy_C /Game/Chars/BP_Enemy.BP_Enemy_C\nS 5000 %d\nE Guard_1 500 500 0 0 %d -1 BP_Enemy_C\n" ..
+    "E Guard_2 900 900 0 0 1 -1 BP_Enemy_C\nD 9 Guard_2 50.0"
+files["test/peer-world.txt"] = oldWorld:format(1, 0)
+runWorld(30)
+assert(#damaged == 0, "a death or damage from the other world applied before the worlds were paired")
+assert(logged("Damage from the other game dropped: the two worlds are not paired yet"), "dropped damage not logged")
+-- Our own guard dies by the mission's script before the pairing: that is not reported to the host, ever.
+hooks["/Game/BluePrints/CoreClasses/Character/BP_Enemy.BP_Enemy_C:Death"]({ get = function() return guard2 end })
+runWorld(12)
+assert(not files["test/world.txt"]:find("K Guard_2", 1, true), "a death before the pairing was reported")
+pairWorlds()
+assert(logged("Paired with the other game's world for %d+ s"), "pairing not logged")
+assert(#damaged == 1 and damaged[1][1] == guard and damaged[1][2] >= 1000, "the host's dead guard not killed here after the pairing")
+runWorld(6)
+assert(not files["test/world.txt"]:find("\nD ", 1, true), "the kill was sent back as damage: " .. files["test/world.txt"])
+assert(not files["test/world.txt"]:find("K Guard_2", 1, true), "a death before the pairing was reported after it")
+assert(logged("Our Guard_2 died before the worlds were paired: not telling the host"), "unpaired death not logged")
+-- A new world over there: pairing starts again, and its old damage numbers are not replayed.
+files["test/peer-world.txt"] = oldWorld:format(2, 1)
+runWorld(6)
+assert(logged("The other game entered a new world %(5000/2%): pairing again"), "new world of the other game not logged")
+
+-- Host: player 2's kill waits for the pairing, then is applied once and not sent back as damage.
+reset(); printed = {}
+local hostGuard = character("Guard_H", 3, { "BP_Enemy_C" }, 0, 0)
+characters = { hostGuard }
+damaged = {}
+start("Host", "mirror")
+files["test/peer-world.txt"] = "M ?\nS 7000 1\nK Guard_H"
+runWorld(30)
+assert(#damaged == 0, "player 2's kill applied before the worlds were paired")
+assert(logged("Kills from player 2 wait: the two worlds are not paired yet"), "waiting kill not logged")
+pairWorlds()
+assert(#damaged == 1 and damaged[1][1] == hostGuard, "player 2's kill not applied after the pairing")
+runWorld(6)
+assert(not files["test/world.txt"]:find("\nD ", 1, true), "player 2's kill was sent back as damage: " .. files["test/world.txt"])
+
+-- Player 2 pressed the host's death screen button and loaded first: until the host's game enters its new world,
+-- the old one is not matched at all (no guard killed from it, even after the usual pairing time).
+reset(); printed = {}
+local waitGuard = character("Guard_1", 3, { "BP_Enemy_C" }, 500, 500)
+characters = { character("BP_Partisan_Zorin_C_22", 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" }, 0, 0), waitGuard }
+copies = {}
+damaged = {}
+local awaitPressed = {}
+screenState.CurrentDeadScreen = nil
+FindFirstOf = function(name)
+    if name == "Partisans_GameState_C" then return screenState end
+    if name == "Partisans_GameInstance_C" then return instance end
+    return findBeforeScreen(name)
+end
+start("Client", "mirror")
+local pressWorld = "M ?\nC BP_Enemy_C /Game/Chars/BP_Enemy.BP_Enemy_C\nS 6000 %d\nE Guard_1 500 500 0 0 %d -1 BP_Enemy_C\nB %d " .. buttonEvent
+files["test/peer-world.txt"] = pressWorld:format(1, 1, 1)
+runWorld(20)
+pairWorlds()
+screenState.CurrentDeadScreen = deathScreen(awaitPressed)
+files["test/peer-world.txt"] = pressWorld:format(1, 0, 2) -- the guard died there, the host pressed its button
+runWorld(6)
+assert(#awaitPressed == 1, "the host's button not pressed here")
+screenState.CurrentDeadScreen = nil
+local killsBefore = #damaged
+world.GetAddress = function() return 51 end -- this game loads its save first
+waitGuard.IsValid = function() return true end
+runWorld(20)
+fakeNow = fakeNow + 15
+runWorld(20)
+assert(#damaged == killsBefore, "the host's old world killed the guard in this fresh one")
+assert(logged("Waiting for the host's game to enter its new world"), "waiting for the host's new world not logged")
+files["test/peer-world.txt"] = pressWorld:format(2, 1, 2) -- the host's fresh world: the guard is alive
+runWorld(12)
+assert(logged("The host's game entered its new world: matching it"), "the host's new world not taken")
+pairWorlds()
+assert(#damaged == killsBefore, "a guard alive in the host's fresh world was killed")
+world.GetAddress = function() return 7 end
+FindFirstOf = findBeforeScreen
+
+-- Copies of the other player's fighters: not for a fighter that is not in the mission there, not during a cutscene
+-- there, and not in the first 20 s of a pairing (the mission intro). A copy walks at the real fighter's speed.
+reset(); printed = {}
+local storySpawn = statics.BeginDeferredActorSpawnFromClass
+statics.BeginDeferredActorSpawnFromClass = function(_, _, _, transform)
+    local copy = character("BP_Partisan_Zorin_C_" .. (2147200000 - #copies), 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" },
+        transform.Translation.X, transform.Translation.Y, { TypeState = 0, CharacterMovement = { MaxWalkSpeed = 600 } })
+    copy.K2_DestroyActor = function() copy.destroyed = true end
+    copies[#copies + 1] = copy
+    characters[#characters + 1] = copy
+    return copy
+end
+local runner = character("BP_Partisan_Zorin_C_23", 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" }, 5000, 5000,
+    { TypeState = 2, PartisanActivityState = 0, CharacterMovement = { MaxWalkSpeed = 375 } })
+local spotter = character("Enemy_W", 3, { "BP_Enemy_Kar_C", "BP_Enemy_C" }, 900, 0)
+characters = { runner, spotter }
+copies = {}
+start("Host", "mirror")
+local squadWorld = "M ?\nC BP_Partisan_Zorin_C /Game/Chars/BP_Partisan_Zorin.BP_Partisan_Zorin_C\nS 4300 1\n" ..
+    "P Cl_Zorin 100 0 0 0 1 -1 BP_Partisan_Zorin_C\nT Cl_Zorin 0 2 0 %s 0 0 150\n" ..
+    "P Cl_Fetisov -1000 16000 0 0 1 -1 BP_Partisan_Zorin_C\nT Cl_Fetisov 0 0 0 1 0 0 -"
+files["test/peer-world.txt"] = squadWorld:format("0")
+runWorld(12)
+assert(#copies == 0, "copies made in the first seconds of the pairing")
+assert(logged("No copy of the other player's Cl_Zorin for now: its world was seen here %d+ s ago"), "intro wait not logged")
+assert(files["test/world.txt"]:find("\nT BP_Partisan_Zorin_C_23 %- 2 %- 0 %- %- 375"), files["test/world.txt"])
+pairWorlds()
+assert(#copies == 1, "copies: " .. #copies)
+local runnerCopy = copies[1]
+assert(logged("No copy of the other player's Cl_Fetisov for now: not in the mission there %(PartisanActivityState 1%)"), "inactive fighter not held")
+assert(runnerCopy.CharacterMovement.MaxWalkSpeed == 165, "the copy does not walk at the real fighter's speed: " .. runnerCopy.CharacterMovement.MaxWalkSpeed)
+-- The host's enemy grows suspicious of the copy: player 2 is told.
+spotter.Controller.Blackboard = { IsValid = function() return true end,
+    GetValueAsObject = function(_, key) if key == "SuspiciousTarget" then return runnerCopy end end }
+runWorld(12)
+assert(files["test/world.txt"]:find("\nW Cl_Zorin Enemy_W s", 1, true), files["test/world.txt"])
+assert(logged("Enemy Enemy_W is suspicious of player 2's Cl_Zorin %(its copy here%): warning player 2"), "spotting not logged")
+spotter.Controller.Blackboard = nil
+-- A cutscene there: the copy goes away until it ends.
+files["test/peer-world.txt"] = squadWorld:format("0") .. "\nV Seq_Intro"
+runWorld(12)
+assert(runnerCopy.destroyed, "the copy stayed during the other player's cutscene")
+assert(logged("No copy of the other player's Cl_Zorin for now: a cutscene plays there"), "cutscene hold not logged")
+files["test/peer-world.txt"] = squadWorld:format("0")
+runWorld(12)
+assert(#copies == 2 and not copies[2].destroyed, "the copy did not come back after the cutscene")
+-- The fighter leaves the mission there: its copy goes away.
+files["test/peer-world.txt"] = squadWorld:format("1")
+runWorld(12)
+assert(copies[2].destroyed, "the copy of a fighter that left the mission stayed")
+statics.BeginDeferredActorSpawnFromClass = storySpawn
+
+-- The story: quest stages, a lost mission, triggers, cutscenes and saves, replayed only after the pairing.
+reset(); printed = {}
+local finished, plays, stops, skipsHere = {}, 0, 0, 0
+local questState = { IsValid = function() return true end, IsAlertInProgress = false, CurrentDeadScreen = nil }
+local function keeper(name, id)
+    local class = { IsValid = function() return true end, GetFName = function() return fakeName("BP_QuestKeeper_Move_C") end }
+    local k = { IsValid = function() return true end, GetFName = function() return fakeName(name) end, GetClass = function() return class end,
+        IsActive = true, IsCompleted = false, Quest = { QuestID = id } }
+    k.ForceFinishQuest = function(self) self.IsCompleted = true; finished[#finished + 1] = name end
+    k.CreateDeadScreen = function() questState.CurrentDeadScreen = deathScreen({}) end
+    return k
+end
+local keeperA, keeperB = keeper("Keeper_A", 3), keeper("BP_QuestKeeper_Move_C_2147400000", 7)
+questState.QuestKeepers = { ForEach = function(_, cb)
+    for i, k in ipairs({ keeperA, keeperB }) do cb(i, { get = function() return k end }) end
+end }
+local saveNames = { auto = "Autosave1", quick = "" }
+local saveInstance = { IsValid = function() return true end, GetFName = function() return fakeName("GI") end,
+    GetClass = function() return { IsValid = function() return true end, GetFName = function() return fakeName("Partisans_GameInstance_C") end,
+        GetFullName = function() return "BlueprintGeneratedClass /Game/GI.Partisans_GameInstance_C" end,
+        GetSuperStruct = function() return nil end, ForEachFunction = function() end, ForEachProperty = function() end } end,
+    CurrentAutoSaveName = { ToString = function() return saveNames.auto end },
+    CurrentQuickSaveName = { ToString = function() return saveNames.quick end } }
+local storyZorin = character("BP_Partisan_Zorin_C_30", 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" }, 0, 0)
+local saveBox = { IsValid = function() return true end, GetFName = function() return fakeName("BP_SaveTriggerBox3") end, WasSave = false }
+saveBox.ReceiveActorBeginOverlap = function(self, who) self.with = who; self.WasSave = true end
+local position = 0
+local seqPlayer = { IsValid = function() return true end, playing = false }
+seqPlayer.IsPlaying = function(self) return self.playing end
+seqPlayer.Play = function(self) self.playing = true; plays = plays + 1 end
+seqPlayer.GoToEndAndStop = function(self) self.playing = false; stops = stops + 1 end
+seqPlayer.GetPlaybackPosition = function() return position end
+seqPlayer.GetLength = function() return 30 end
+local seqActor = { IsValid = function() return true end, GetFName = function() return fakeName("Seq_Intro") end, SequencePlayer = seqPlayer }
+FindFirstOf = function(name)
+    if name == "Partisans_GameState_C" then return questState end
+    if name == "Partisans_GameInstance_C" then return saveInstance end
+    return findBeforeScreen(name)
+end
+local findAllStory = FindAllOf
+FindAllOf = function(name)
+    if name == "BP_SaveTriggerBox_C" then return { saveBox } end
+    if name == "LevelSequenceActor" then return { seqActor } end
+    return findAllStory(name)
+end
+characters = { storyZorin }
+copies = {}
+start("Client", "mirror")
+local storyWorld = "M ?\nS 9000 1\nQ Keeper_A 1 %d\nQ BP_QuestKeeper_Move_C#7 1 %d\nF %d\nZ %d %s"
+local function storyLines(a, b, f, extra) return storyWorld:format(a, b, f, 0, "-") .. (extra or "") end
+files["test/peer-world.txt"] = storyLines(0, 0, 0)
+runWorld(20)
+assert(files["test/world.txt"]:find("\nQ Keeper_A 1 0", 1, true) and files["test/world.txt"]:find("\nQ BP_QuestKeeper_Move_C#7 1 0", 1, true), files["test/world.txt"])
+-- A stage finished there before the pairing is the other game's own: logged, not replayed.
+files["test/peer-world.txt"] = storyLines(1, 0, 0)
+runWorld(6)
+pairWorlds()
+assert(#finished == 0, "a stage finished before the pairing was replayed")
+assert(logged("Story paired: 2 quest stages here, 2 there; not the same: Keeper_A %(done there%)"), "pairing differences not logged")
+-- A stage finished there after the pairing is finished here (a stage spawned while playing is matched by its quest id).
+files["test/peer-world.txt"] = storyLines(1, 1, 0)
+runWorld(6)
+assert(#finished == 1 and finished[1] == "BP_QuestKeeper_Move_C_2147400000", "the other game's finished stage not finished here")
+assert(logged("Quest stage BP_QuestKeeper_Move_C#7 was finished in the other game: finished here too"), "finished stage not logged")
+runWorld(6)
+assert(#finished == 1, "a finished stage finished twice")
+-- The mission is lost there: after a moment the death screen comes up here too.
+files["test/peer-world.txt"] = storyLines(1, 1, 1)
+runWorld(6)
+assert(questState.CurrentDeadScreen == nil, "the death screen came up at once (it gets a moment to come by itself)")
+fakeNow = fakeNow + 2
+runWorld(6)
+assert(questState.CurrentDeadScreen ~= nil and logged("The other game lost the mission %(death screen there%): death screen here too, through the quest keeper's CreateDeadScreen"), "the other game's lost mission not shown here")
+runWorld(20)
+assert(files["test/world.txt"]:find("\nF 1", 1, true), "our own death screen not counted: " .. files["test/world.txt"])
+questState.CurrentDeadScreen = nil
+-- A save point set off there is set off here with our own fighter, and checked.
+files["test/peer-world.txt"] = storyLines(1, 1, 1, "\nR BP_SaveTriggerBox3")
+runWorld(20)
+assert(saveBox.with == storyZorin, "the other game's save point not set off here")
+fakeNow = fakeNow + 3
+runWorld(20)
+assert(logged("Trigger BP_SaveTriggerBox3 %(BP_SaveTriggerBox_C%) set off like in the other game: it took"), "trigger result not logged")
+assert(files["test/world.txt"]:find("\nR BP_SaveTriggerBox3", 1, true), files["test/world.txt"])
+-- A cutscene starts there: it starts here; skipped there: skipped here.
+files["test/peer-world.txt"] = storyLines(1, 1, 1, "\nV Seq_Intro")
+runWorld(20)
+assert(plays == 1 and logged("Cutscene Seq_Intro started in the other game: started here too"), "the other game's cutscene not started here")
+assert(logged("Cutscene Seq_Intro started here %(30%.0 s long%)"), "cutscene start not logged")
+files["test/peer-world.txt"] = storyLines(1, 1, 1, "\nX Seq_Intro")
+runWorld(6)
+assert(stops == 1 and logged("Cutscene Seq_Intro was skipped in the other game: skipped here too"), "the other game's skip not repeated here")
+runWorld(20)
+assert(files["test/world.txt"]:find("\nX Seq_Intro", 1, true) and logged("Cutscene Seq_Intro ended here after %d+ s %(skipped at 0%.0 of 30%.0 s%)"), "our own skip not sent")
+-- Saves: ours are counted and sent, the other game's are logged.
+saveNames.auto = "Autosave2"
+runWorld(20)
+assert(logged("Saved here %(auto save 1%): Autosave1 %- %-> Autosave2 %-"), "our save not logged")
+assert(files["test/world.txt"]:find("\nZ 1 auto", 1, true), files["test/world.txt"])
+files["test/peer-world.txt"] = storyWorld:format(1, 1, 1, 1, "quick")
+runWorld(6)
+assert(logged("The other game saved %(quick save 1%): a quick save is not repeated here"), "the other game's save not logged")
+-- The host's enemy notices our fighter (its copy there): a warning here.
+files["test/peer-world.txt"] = storyLines(1, 1, 1, "\nW BP_Partisan_Zorin_C_30 Guard_9 s")
+runWorld(6)
+ticks[1]()
+assert(hudText:find("Тебя замечают у хоста: Zorin", 1, true), hudText)
+assert(logged("The host's Guard_9 is suspicious of our BP_Partisan_Zorin_C_30: warned"), "warning not logged")
+FindFirstOf, FindAllOf = findBeforeScreen, findAllStory
 print = realPrint
 
 os.time, FindFirstOf, FindAllOf = realTime, findFirst, findAllBefore
-print("PASS Lua game API boundary: hand over several fighters (join mode), point and step orders, groups, stale and released assignments, client keys, own squads in mirror mode, copy poses and stuck copies")
+print("PASS Lua game API boundary: hand over several fighters (join mode), point and step orders, groups, stale and released assignments, client keys, own squads in mirror mode, copy poses and stuck copies, world pairing after loads, copy holds, story replay")
