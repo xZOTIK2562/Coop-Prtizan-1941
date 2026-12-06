@@ -570,5 +570,45 @@ runWorld(12)
 world.GetAddress = function() return 7 end
 assert(#damaged == 1, "an old hit landed again after a reload")
 assert(files["test/world.txt"]:find("S %d+ 2"), "the reload is not announced as a new world: " .. files["test/world.txt"])
+-- Restarts must not leave clones (1.7.0: player 2's squad on the host grew 3 -> 6 -> 9 over a few restarts).
+-- A copy that outlives a reset of the view is hidden and removed, and it is never sent as our own fighter.
+reset()
+FindAllOf = function(name) return name == "Character" and characters or {} end
+local defaultSpawn = statics.BeginDeferredActorSpawnFromClass
+statics.BeginDeferredActorSpawnFromClass = function(_, _, _, transform)
+    local copy = character("BP_Partisan_Zorin_C_" .. (2147400000 - #copies), 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" },
+        transform.Translation.X, transform.Translation.Y)
+    copy.removals = 0
+    copy.K2_DestroyActor = function() copy.removals = copy.removals + 1 end -- removing it does not work
+    copies[#copies + 1] = copy
+    characters[#characters + 1] = copy
+    return copy
+end
+local ownZorin = character("BP_Partisan_Zorin_C_1", 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" }, 1, 2)
+characters = { ownZorin }
+copies = {}
+start("Host", "mirror")
+local squadLine = "M ?\nC BP_Partisan_Zorin_C /Game/Chars/BP_Partisan_Zorin.BP_Partisan_Zorin_C\nP %s 50 50 0 0 1 -1 BP_Partisan_Zorin_C"
+files["test/peer-world.txt"] = squadLine:format("Cl_Zorin")
+runWorld(20)
+assert(#copies == 1 and not copies[1].hidden, "player 2's fighter not shown")
+world.GetAddress = function() return 12 end -- the mission is loaded again, the old copy survives
+files["test/peer-world.txt"] = squadLine:format("Cl_Zorin_2")
+runWorld(40)
+assert(#copies == 2 and not copies[2].hidden, "player 2's fighter not shown again after the restart")
+assert(copies[1].hidden and copies[1].removals >= 2, "a leftover copy stays visible as a clone")
+local sent = files["test/world.txt"]
+assert(sent:find("P BP_Partisan_Zorin_C_1 ", 1, true), sent)
+assert(not sent:find(copies[1]:GetFName():ToString(), 1, true) and not sent:find(copies[2]:GetFName():ToString(), 1, true),
+    "a copy was sent back as our own fighter: " .. sent)
+-- Whatever goes wrong on the other side, the number of its fighters shown here is capped.
+local many = { "M ?", "C BP_Partisan_Zorin_C /Game/Chars/BP_Partisan_Zorin.BP_Partisan_Zorin_C" }
+for i = 1, 14 do many[#many + 1] = string.format("P Cl_Many_%d %d 50 0 0 1 -1 BP_Partisan_Zorin_C", i, i * 100) end
+local before = #copies
+files["test/peer-world.txt"] = table.concat(many, "\n")
+runWorld(60)
+assert(#copies - before == 10, "copies of the other player's squad not capped: " .. (#copies - before))
+statics.BeginDeferredActorSpawnFromClass = defaultSpawn
+world.GetAddress = function() return 7 end
 os.time, FindFirstOf, FindAllOf = realTime, findFirst, findAllBefore
 print("PASS Lua game API boundary: hand over several fighters, point and step orders, groups, stale and released assignments, client keys")

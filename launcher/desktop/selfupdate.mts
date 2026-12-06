@@ -12,7 +12,7 @@ import semver from "semver";
  *   { "version": "1.8.0", "url": "https://…/Partisans-1941-Coop-1.8.0.zip", "sha512": "<hex>", "size": 99751711,
  *     "launcher": "1.8.0", "mod": { "url": "https://…/Partisans-1941-Coop-mod-1.8.0.zip", "sha512": "<hex>", "size": 80000 },
  *     "notes": "…" }
- * url is the full bundle that is handed out by hand: "Партизаны 1941.exe", latest.yml and Coop\. Launchers before 1.8
+ * url is the full bundle that is handed out by hand: "Партизаны 1941.exe", latest.yml and Coop\. Launchers before 1.7.1
  * only know this one. launcher is the version of the exe inside it; a launcher that is at least that new downloads
  * only mod: latest.yml and Coop\, a few kilobytes instead of a hundred megabytes.
  */

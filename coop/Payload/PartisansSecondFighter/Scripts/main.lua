@@ -589,6 +589,12 @@ end
 
 local view
 local worldSerial = 0 -- counts the worlds this game entered; the other side sees a restart as a new number
+-- Every copy this game ever created, by name. Spawned actors get names from one counter that never repeats in a
+-- run of the game, so a character with such a name is always a copy, even after the view that made it was reset
+-- and forgot it. Such a copy must never be sent to the other side as our own fighter: the other side would make a
+-- copy of the copy, and after a few restarts both games fill up with clones.
+local copyNames = {}
+local MAX_SQUAD_COPIES = 10 -- more fighters than this from the other player means something went wrong
 local function resetView(map)
     if view then
         for _, entry in pairs(view.entries) do
@@ -873,7 +879,7 @@ onEnemyDamage = function(actor, damage)
     if not name then return end
     local target
     if role == "Host" then
-        if view.copies[name] then return end
+        if view.copies[name] or copyNames[name] then return end
         target = name
     else
         local key = view.bound[name] -- the host's name of the enemy this puppet shows
@@ -1213,6 +1219,9 @@ local function hasWord(text, words)
     return false
 end
 local function lootField(name) return hasWord(name, { "loot", "inventory", "item", "weapon", "ammo", "search", "empty" }) end
+-- Fields that change all the time by themselves (the bobbing hint markers, mouse hover, timelines): in 1.7.0 the
+-- hint markers alone used up the whole world log of a mission.
+local function noisyField(name) return hasWord(name:lower(), { "hintheight", "growthdirection", "cursorishover", "timeline_" }) end
 
 local function worldLine(message)
     if worldWatch.logged >= 600 then return end
@@ -1254,6 +1263,9 @@ local function readState(item)
             local partName = fname(part) or "part"
             for field, value in pairs(plainFields(part, { arrays = true })) do state[partName .. "." .. field] = value end
         end
+    end
+    for field in pairs(state) do
+        if noisyField(field) then state[field] = nil end
     end
     return state
 end
@@ -1362,7 +1374,7 @@ local function writeWorld()
     local withOthers = role == "Host"
     for _, actor in ipairs(FindAllOf("Character") or {}) do
         local name = actor:IsValid() and fname(actor)
-        if name and not name:find("%s") and not view.copies[name] then
+        if name and not name:find("%s") and not view.copies[name] and not copyNames[name] then
             local kind = kindOf(actor)
             local class, path = classPath(actor)
             if (kind == "P" or withOthers) and not ignoredClass(class) then
@@ -1410,11 +1422,31 @@ local function reindex()
     view.indexedAt = view.tick
 end
 
+-- A copy that no entry owns any more (its view was reset, removing it failed) would stand next to the real
+-- fighter as a clone: hide it at once and remove it.
+local function sweepLeftoverCopies()
+    local owned = {}
+    for _, entry in pairs(view.entries) do
+        if entry.copy and entry.localName then owned[entry.localName] = true end
+    end
+    for name, actor in pairs(view.index) do
+        if copyNames[name] and not owned[name] and actor:IsValid() then
+            view.copies[name], view.bound[name], view.copySource[name] = nil, nil, nil
+            stopLocalAi(actor)
+            setHidden(actor, true)
+            local removed = pcall(function() actor:K2_DestroyActor() end)
+            view.index[name] = nil
+            view.leftovers = (view.leftovers or 0) + 1
+            rare("leftover:" .. name, 600, "Removed a leftover copy " .. name .. (removed and "" or " (hidden, removal failed)"))
+        end
+    end
+end
+
 -- The nearest local enemy of the same class that is not bound to a host enemy yet.
 local function nearestFree(class, x, y)
     local best, bestName, bestDistance = nil, nil, 2500 * 2500
     for name, actor in pairs(view.index) do
-        if not view.bound[name] and not view.copies[name] and actor:IsValid() and className(actor) == class then
+        if not view.bound[name] and not view.copies[name] and not copyNames[name] and actor:IsValid() and className(actor) == class then
             local position = actor:K2_GetActorLocation()
             local distance = (position.X - x) ^ 2 + (position.Y - y) ^ 2
             if distance < bestDistance then best, bestName, bestDistance = actor, name, distance end
@@ -1427,7 +1459,9 @@ local function makeCopy(key, path, class, x, y, z, yaw)
     if not path or view.failedClass[path] then return nil end
     local ok, copy = pcall(spawnCopy, path, x, y, z, yaw)
     if ok and copy then
-        view.copies[fname(copy) or key] = true
+        local name = fname(copy)
+        if name then copyNames[name] = true end
+        view.copies[name or key] = true
         local controller = "none"
         pcall(function()
             local c = copy.Controller
@@ -1450,7 +1484,7 @@ local function readPeerWorld()
     -- Parsed on every read (4 times a second), changed or not: deaths and extras are checked against it.
     text = unescape(text)
     view.tick = view.tick + 1
-    if view.tick - view.indexedAt >= 8 then reindex() end
+    if view.tick - view.indexedAt >= 8 then reindex(); sweepLeftoverCopies() end
     local classes, entries, killed, hits, damages, articy = {}, {}, {}, {}, {}, {}
     local peerSession, peerSerial, hostAlert
     view.peerMap = nil
@@ -1600,7 +1634,14 @@ local function readPeerWorld()
                     if actor and (not actor:IsValid() or view.bound[name] or view.copies[name]) then actor = nil end
                     if not actor and mirror then actor, localName = nearestFree(class, x, y) end
                 end
-                if not actor and not hostDead and spawns < SPAWNS_PER_SNAPSHOT then
+                local tooMany = false
+                if squad and not actor then
+                    local count = 0
+                    for _, other in pairs(view.entries) do if other.squad and other.copy then count = count + 1 end end
+                    tooMany = count >= MAX_SQUAD_COPIES
+                    if tooMany then rare("too-many-squad", 60, "The other player sends more than " .. MAX_SQUAD_COPIES .. " fighters: no more copies are made") end
+                end
+                if not actor and not hostDead and not tooMany and spawns < SPAWNS_PER_SNAPSHOT then
                     spawns = spawns + 1
                     actor = makeCopy(key, path, class, x, y, z, yaw)
                     localName, copy = actor and fname(actor), actor ~= nil
@@ -2326,7 +2367,7 @@ if role == "Host" then
         if not ok then log(tostring(err)) end
     end)
     LoopInGameThreadWithDelay(50, worldLoop)
-    log("Loaded 1.7.0 (" .. coopMode .. "). F5 hands the selected fighters to player 2 (up to 6). F6 takes them back.")
+    log("Loaded 1.7.1 (" .. coopMode .. "). F5 hands the selected fighters to player 2 (up to 6). F6 takes them back.")
 elseif role == "Client" then
     bindControl(controls.move, function() moveToCursor(false) end)
     bindControl(controls.addToRoute, function() moveToCursor(true) end)
@@ -2349,7 +2390,7 @@ elseif role == "Client" then
         if not ok then log(tostring(err)) end
     end)
     LoopInGameThreadWithDelay(50, worldLoop)
-    log("Loaded 1.7.0 (" .. coopMode .. "). Right click sends fighters to the cursor, Shift+right click adds to the route, 1..6 pick fighters, 0 picks all, Delete stops.")
+    log("Loaded 1.7.1 (" .. coopMode .. "). Right click sends fighters to the cursor, Shift+right click adds to the route, 1..6 pick fighters, 0 picks all, Delete stops.")
 else
     error("Unknown second-fighter role")
 end
