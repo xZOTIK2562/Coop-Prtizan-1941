@@ -51,6 +51,10 @@ local share = {
     restart     = true,   -- when the host restarts the mission, player 2's game restarts it too
 }
 
+-- "mirror" (each player runs the mission, see the world section) or "join"; Launch.ps1 fills it in.
+local coopMode = "__COOP_MODE__"
+if coopMode ~= "join" then coopMode = "mirror" end
+
 local function bind(key, callback, shift)
     if key == nil then return end
     local modifiers = {}
@@ -329,7 +333,11 @@ end
 local function moveToCursor(queued)
     -- Right click also works in menus and before the host hands over fighters: stay silent there.
     if not inMission() then return end
-    if not hostState() then return quiet("wait", "Right click ignored: the host has not handed over fighters yet") end
+    -- In mirror mode player 2 leads its own squad with the game's own clicks: no hint for every click.
+    if not hostState() then
+        if coopMode == "mirror" then return end
+        return quiet("wait", "Right click ignored: the host has not handed over fighters yet")
+    end
     local x, y, z = cursorPoint()
     if not x then return quiet("cursor", "Right click ignored: nothing under the cursor") end
     send(string.format("%s:%s:%d:%d:%d", queued and "MQ" or "M", slotText(),
@@ -357,8 +365,6 @@ end
 -- Every ~300 ms each side writes world.txt; the bridge streams it, the other side reads peer-world.txt.
 -- Lines: "M <map>", "C <class> <class path>", "<kind> <name> x y z yaw alive hp <class>" with kind
 -- P = partisan, E = enemy, N = anyone else, and "K <name>" = player 2 killed this enemy of the host.
-local coopMode = "__COOP_MODE__"
-if coopMode ~= "join" then coopMode = "mirror" end
 local ROLE_AUTHORITY = 3
 local lifeProbe = {}      -- class name -> { name = property, kind = "dead" | "alive" | "health" } or false
 local classChains = {}    -- class name -> { [ancestor class name] = true }
@@ -595,14 +601,22 @@ local worldSerial = 0 -- counts the worlds this game entered; the other side see
 -- copy of the copy, and after a few restarts both games fill up with clones.
 local copyNames = {}
 local MAX_SQUAD_COPIES = 10 -- more fighters than this from the other player means something went wrong
-local function resetView(map)
+local killingCopy = false -- set while a copy is killed because its owner reported it dead: no damage goes back
+-- sameWorld: match everything again in the world we are in (no new world, no new serial for the other side).
+local function resetView(map, sameWorld)
     if view then
         for _, entry in pairs(view.entries) do
             if entry.copy and entry.actor:IsValid() then pcall(function() entry.actor:K2_DestroyActor() end) end
         end
-        if map and view.map == map then log("Mission " .. tostring(map:match("([^/.]+)$")) .. " loaded again: matching starts over") end
+        if sameWorld then
+            for _, actor in pairs(view.hiddenByUs) do
+                if actor:IsValid() then setHidden(actor, false) end
+            end
+        elseif map and view.map == map then
+            log("Mission " .. tostring(map:match("([^/.]+)$")) .. " loaded again: matching starts over")
+        end
     end
-    if map then worldSerial = worldSerial + 1 end
+    if map and not sameWorld then worldSerial = worldSerial + 1 end
     local old = view
     view = { map = map, worldKey = map and worldKey(map), entries = {}, holdHidden = {}, damages = {}, lastDamage = 0, alertSeen = nil, copies = {}, bound = {}, hiddenByUs = {}, failedClass = {}, index = {}, indexedAt = -100,
         tick = 0, lastText = nil, peerMap = nil, kills = {}, killsDone = {}, statsLoggedAt = 0,
@@ -611,10 +625,12 @@ local function resetView(map)
     -- The other game's hit and damage numbers keep counting across our reloads: keep the last ones seen, or
     -- its last few seconds of hits would land again on the fresh enemies.
     if old then view.peerSession, view.lastHit, view.lastDamage = old.peerSession, old.lastHit, old.lastDamage end
-    deaths = {}
+    view.startedAt = sameWorld and old and old.startedAt or os.time()
+    if not sameWorld then deaths = {} end
 end
 resetView(nil)
 local SPAWNS_PER_SNAPSHOT = 8
+local FRESH_WORLD_SECONDS = 30 -- a mission this young was just restarted here: the host's restart is not repeated
 
 -- An entry whose character is gone (killed and removed, or the level reloaded): forget its local name too,
 -- otherwise a new character with the same name is taken for an already matched one.
@@ -743,6 +759,7 @@ end
 -- game) is sent to the other side and applied to the real fighter there. Lines: "H <number> <name> <damage>".
 local hitNumber = 0
 onPartisanDamage = function(actor, damage)
+    if killingCopy then return end -- its owner already reported it dead: nothing to send back
     local name = fname(actor)
     local source = name and view.copySource[name]
     if not source and name and damage > 0 then
@@ -948,6 +965,31 @@ end
 local gv = { vars = nil, names = nil, base = {}, outbox = {}, number = 0, lastIn = 0, pending = {}, cursor = 0,
     quietUntil = 0, setter = nil, worldKey = nil, missing = 0 }
 
+local function validObject(value) return value ~= nil and type(value) ~= "boolean" and value.IsValid and value:IsValid() and value or nil end
+
+-- 1.7.1 found no ArticyGlobalVariables object in either game: the game may create it only when asked. The
+-- player controller's ArticyFlowPlayer knows it (GetGVs, OverrideGV), and the class can make the default one.
+local function askForGlobals()
+    local found, how
+    pcall(function()
+        local player = validObject(helpers.GetPlayerController().ArticyFlowPlayer)
+        if not player then return end
+        for _, way in ipairs({ { "flow player GetGVs", function() return player:GetGVs() end },
+            { "flow player OverrideGV", function() return player.OverrideGV end } }) do
+            local ok, value = pcall(way[2])
+            if ok and validObject(value) then found, how = value, way[1]; return end
+        end
+    end)
+    if not found then
+        pcall(function()
+            local default = StaticFindObject("/Script/ArticyRuntime.Default__ArticyGlobalVariables")
+            local value = validObject(default) and default:GetDefault(helpers.GetWorld())
+            if validObject(value) then found, how = value, "ArticyGlobalVariables.GetDefault" end
+        end)
+    end
+    return found, how
+end
+
 local function findGlobals()
     local best
     for _, object in ipairs(FindAllOf("ArticyGlobalVariables") or {}) do
@@ -956,7 +998,10 @@ local function findGlobals()
             if not best or full:find("Transient", 1, true) then best = object end
         end
     end
-    return best
+    if best then return best end
+    local asked, how = askForGlobals()
+    if asked then rare("articy-way", 600, "Articy global variables found through " .. how) end
+    return asked
 end
 
 local articyKinds = { ArticyBool = "b", ArticyInt = "i", ArticyString = "s" }
@@ -1527,7 +1572,16 @@ local function readPeerWorld()
         if not view.hostSerial then view.hostSerial = peerSerial
         elseif peerSerial > view.hostSerial then
             view.hostSerial = peerSerial
-            if share.restart and view.peerMap == map and not view.restarting then
+            local age = os.time() - (view.startedAt or 0)
+            if share.restart and view.peerMap == map and not view.restarting and age < FRESH_WORLD_SECONDS then
+                -- Both death screens were answered: this game is already fresh, a second restart would only
+                -- throw the player back once more. Match the host's fresh world again instead.
+                log(string.format("The host restarted %s; this game restarted it %d s ago too: matching again without a second restart", shortMap(map), age))
+                local serial = view.hostSerial
+                resetView(map, true)
+                view.hostSerial = serial
+                return
+            elseif share.restart and view.peerMap == map and not view.restarting then
                 view.restarting = true
                 local level = shortMap(map)
                 log("The host restarted " .. level .. ": restarting it here too")
@@ -1673,7 +1727,10 @@ local function readPeerWorld()
                 local localDead = deaths[entry.localName] or fallen(entry.actor)
                 if hostDead and not entry.own and not entry.killed then
                     entry.killed, entry.killTick = true, view.tick
-                    if not localDead and not killActor(entry.actor) then dropBody(entry.actor) end
+                    killingCopy = entry.copy == true
+                    local killed = localDead or killActor(entry.actor)
+                    killingCopy = false
+                    if not killed then dropBody(entry.actor) end
                 elseif entry.killed and not localDead and entry.killTick and view.tick - entry.killTick >= 4 then
                     entry.killTick = nil
                     dropBody(entry.actor) -- the game's damage did not kill it
@@ -1812,6 +1869,97 @@ local function watchMedia()
     return false
 end
 
+-- ------------------------------------------------------- restart recon --
+-- After a death or an alert both players should come back at the last save point, not at the start of the
+-- mission. For that the mod must load the checkpoint the way the game's death screen does, and 1.7.1 did not see
+-- how: the restarts went past OpenLevel. This only watches and writes to UE4SS.log: save and load slots, console
+-- commands, RestartLevel, the death screen's and the game instance's fields and functions.
+local watchRestart
+do
+    local restartWatch = { screens = {}, instanceLogged = false, lastScreen = nil, lines = 0 }
+    local function restartLine(message)
+        if restartWatch.lines >= 300 then return end
+        restartWatch.lines = restartWatch.lines + 1
+        if restartWatch.lines == 300 then message = message .. " (restart log full, the rest is not logged)" end
+        log(message)
+    end
+    local function paramText(param)
+        local ok, text = pcall(function()
+            local value = param:get()
+            if type(value) == "userdata" or type(value) == "table" then
+                local okText, asText = pcall(function() return value:ToString() end)
+                if okText and asText then return asText end
+                local okClass, class = pcall(function() return value:GetClass():GetFName():ToString() end)
+                if okClass and class then return class end
+            end
+            return tostring(value)
+        end)
+        return ok and tostring(text) or "?"
+    end
+    -- Engine functions with known parameters (unlike the game's own Blueprint functions, reading them is safe):
+    -- name, label, the parameters to print.
+    local nativeWatch = {
+        { "/Script/Engine.GameplayStatics:SaveGameToSlot", "Save game", { 2, 1 } },
+        { "/Script/Engine.GameplayStatics:AsyncSaveGameToSlot", "Save game (async)", { 2, 1 } },
+        { "/Script/Engine.GameplayStatics:LoadGameFromSlot", "Load game", { 1 } },
+        { "/Script/Engine.GameplayStatics:AsyncLoadGameFromSlot", "Load game (async)", { 1 } },
+        { "/Script/Engine.GameplayStatics:DoesSaveGameExist", "Save exists?", { 1 } },
+        { "/Script/Engine.GameplayStatics:DeleteGameInSlot", "Delete save", { 1 } },
+        { "/Script/Engine.GameplayStatics:OpenLevel", "OpenLevel", { 2, 4 } },
+        { "/Script/Engine.KismetSystemLibrary:ExecuteConsoleCommand", "Console command", { 2 } },
+        { "/Script/Engine.PlayerController:RestartLevel", "RestartLevel", {} },
+    }
+    local watchedNatives = 0
+    for _, watch in ipairs(nativeWatch) do
+        local path, label, shown = watch[1], watch[2], watch[3]
+        local ok = pcall(RegisterHook, path, function(_, ...)
+            local params, parts = { ... }, {}
+            for _, index in ipairs(shown) do
+                if params[index] then parts[#parts + 1] = paramText(params[index]) end
+            end
+            local text = table.concat(parts, " ")
+            if label == "Save exists?" then return rare("exists:" .. text, 60, label .. " " .. text) end
+            restartLine(label .. (text ~= "" and (": " .. text) or ""))
+        end)
+        if ok then watchedNatives = watchedNatives + 1 end
+    end
+    log("Save and restart watch: " .. watchedNatives .. " of " .. #nativeWatch .. " engine functions")
+
+    local function describeObject(prefix, object, functionLimit)
+        local fields = {}
+        for field, value in pairs(plainFields(object, { arrays = true })) do fields[#fields + 1] = field .. "=" .. value end
+        table.sort(fields)
+        local functions = {}
+        for _, line in ipairs(functionLines(object, functionLimit)) do functions[#functions + 1] = (line:gsub("^%s*fn ", "")) end
+        restartLine(prefix .. ": fields " .. table.concat(fields, ", "):sub(1, 1500))
+        for first = 1, #functions, 40 do
+            restartLine(prefix .. ": functions " .. table.concat(functions, ", ", first, math.min(#functions, first + 39)))
+        end
+    end
+
+    function watchRestart()
+        if not restartWatch.instanceLogged then
+            restartWatch.instanceLogged = true
+            local instance = validObject(FindFirstOf("Partisans_GameInstance_C")) or validObject(FindFirstOf("GameInstance"))
+            if instance then describeObject("Game instance " .. className(instance), instance, 200) end
+        end
+        local screen
+        pcall(function() screen = validObject(FindFirstOf("Partisans_GameState_C").CurrentDeadScreen) end)
+        local key = screen and (fname(screen) or "?") or nil
+        if key and key ~= restartWatch.lastScreen then
+            local class = className(screen)
+            restartLine("Death screen shown: " .. class .. " on " .. shortMap(view.map) .. " (" .. role .. ")")
+            if not restartWatch.screens[class] then
+                restartWatch.screens[class] = true
+                describeObject("Death screen " .. class, screen, 120)
+            end
+        elseif not key and restartWatch.lastScreen then
+            restartLine("Death screen closed")
+        end
+        restartWatch.lastScreen = key
+    end
+end
+
 local worldLoopTicks = 0
 local function worldLoop()
     -- Before the mission check: the logos play before the main menu.
@@ -1852,6 +2000,10 @@ local function worldLoop()
     if worldLoopTicks % 10 == 7 then
         ok, err = pcall(holdPuppets)
         if not ok then rare("hold", 30, "Puppet hold: " .. tostring(err)) end
+    end
+    if worldLoopTicks % 20 == 11 then
+        ok, err = pcall(watchRestart)
+        if not ok then rare("restartwatch", 60, "Restart watch: " .. tostring(err)) end
     end
     if worldLoopTicks % 30 == 13 then
         ok, err = pcall(watchTargets)
@@ -2367,7 +2519,7 @@ if role == "Host" then
         if not ok then log(tostring(err)) end
     end)
     LoopInGameThreadWithDelay(50, worldLoop)
-    log("Loaded 1.7.1 (" .. coopMode .. "). F5 hands the selected fighters to player 2 (up to 6). F6 takes them back.")
+    log("Loaded 1.7.2 (" .. coopMode .. "). F5 hands the selected fighters to player 2 (up to 6). F6 takes them back.")
 elseif role == "Client" then
     bindControl(controls.move, function() moveToCursor(false) end)
     bindControl(controls.addToRoute, function() moveToCursor(true) end)
@@ -2390,7 +2542,7 @@ elseif role == "Client" then
         if not ok then log(tostring(err)) end
     end)
     LoopInGameThreadWithDelay(50, worldLoop)
-    log("Loaded 1.7.1 (" .. coopMode .. "). Right click sends fighters to the cursor, Shift+right click adds to the route, 1..6 pick fighters, 0 picks all, Delete stops.")
+    log("Loaded 1.7.2 (" .. coopMode .. "). Right click sends fighters to the cursor, Shift+right click adds to the route, 1..6 pick fighters, 0 picks all, Delete stops.")
 else
     error("Unknown second-fighter role")
 end

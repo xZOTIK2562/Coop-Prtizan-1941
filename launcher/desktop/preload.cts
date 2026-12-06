@@ -47,6 +47,7 @@ contextBridge.exposeInMainWorld("launcher", {
   overlay: () => request("launcher:overlay"),
   play: () => request("launcher:play"),
   logs: () => request("launcher:logs"),
+  collectLogs: () => request("launcher:collect-logs"),
   saveLog: () => request("launcher:save-log"),
   settings: (value?: unknown) => request("launcher:settings", value),
   updates: () => request("launcher:updates"),

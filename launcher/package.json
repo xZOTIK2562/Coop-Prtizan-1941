@@ -1,6 +1,6 @@
 {
   "name": "partisans-1941-launcher",
-  "version": "1.7.1",
+  "version": "1.7.2",
   "private": true,
   "dependencies": {
     "electron-store": "^11.0.2",
@@ -35,7 +35,8 @@
     "demo": "electron . --mock",
     "smoke": "electron . --mock --smoke",
     "dist": "npm run build && electron-builder --win --x64",
-    "test:update": "node scripts/test-selfupdate.mjs"
+    "test:update": "node scripts/test-selfupdate.mjs",
+    "test:logs": "node scripts/test-logs.mjs"
   },
   "build": {
     "appId": "org.partisans1941.fancoop",

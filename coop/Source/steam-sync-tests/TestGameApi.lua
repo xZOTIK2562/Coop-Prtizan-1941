@@ -444,6 +444,7 @@ assert(not files["test/world.txt"]:find("Enemy_P 12.0", 1, true), "remote damage
 files["test/peer-world.txt"] = base:gsub("A 0 0 %-", "A 1 1 -")
 runWorld(12)
 assert(#alertCalls == 1, "host alert not started here once: " .. #alertCalls)
+fakeNow = fakeNow + 60 -- the mission here has been running for a minute
 files["test/peer-world.txt"] = base:gsub("S 77 1", "S 77 2")
 runWorld(12)
 assert(#opened == 1, "host restart not followed")
@@ -610,5 +611,51 @@ runWorld(60)
 assert(#copies - before == 10, "copies of the other player's squad not capped: " .. (#copies - before))
 statics.BeginDeferredActorSpawnFromClass = defaultSpawn
 world.GetAddress = function() return 7 end
+-- Both death screens were answered: player 2's game restarted on its own, then the host's restart arrives.
+-- No second restart: the host's fresh world is matched again in place, and copies made in between go away.
+reset()
+local restarts = {}
+statics.OpenLevel = function(_, _, level) restarts[#restarts + 1] = level end
+characters = { character("BP_Partisan_Zorin_C_5", 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" }, 0, 0) }
+copies = {}
+start("Client", "mirror")
+local hostSide = "M ?\nC BP_Partisan_Zorin_C /Game/Chars/BP_Partisan_Zorin.BP_Partisan_Zorin_C\nP Host_Zorin_%d 100 100 0 0 1 -1 BP_Partisan_Zorin_C\nS 91 %d"
+files["test/peer-world.txt"] = hostSide:format(1, 1)
+runWorld(30)
+assert(#copies == 1, "host squad not shown")
+world.GetAddress = function() return 31 end -- player 2 pressed restart on its own death screen
+runWorld(20)
+fakeNow = fakeNow + 5
+files["test/peer-world.txt"] = hostSide:format(2, 2) -- the host restarted too, a few seconds later
+runWorld(30)
+assert(#restarts == 0, "a mission restarted 5 s ago was restarted again")
+local newest = copies[#copies]
+assert(not newest.hidden and not newest.destroyed and newest.position.X == 100, "the host's fresh squad not shown after matching again")
+for i = 1, #copies - 1 do assert(copies[i].destroyed or copies[i].hidden, "an old copy stayed after matching again") end
+-- An old mission is restarted with the host as before.
+fakeNow = fakeNow + 120
+files["test/peer-world.txt"] = hostSide:format(3, 3)
+runWorld(20)
+assert(#restarts == 1, "the host's restart not followed in an old mission")
+-- The other player's fighter died: its copy here is killed, and that killing blow is not sent back to it
+-- (1.7.1 sent 100000 damage back, which would finish off a fighter that is only knocked down).
+reset()
+local partisanHook = "/Game/BluePrints/CoreClasses/Character/BP_Partisan.BP_Partisan_C:ReceivePointDamage"
+local blows = 0
+statics.ApplyPointDamage = function(_, target, amount)
+    blows = blows + 1
+    if hooks[partisanHook] then hooks[partisanHook]({ get = function() return target end }, { get = function() return amount end }) end
+end
+characters = { character("BP_Partisan_Zorin_C_8", 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" }, 0, 0) }
+copies = {}
+start("Host", "mirror")
+local fellLine = "M ?\nC BP_Partisan_Zorin_C /Game/Chars/BP_Partisan_Zorin.BP_Partisan_Zorin_C\nP Cl_Fetisov 50 50 0 0 %d -1 BP_Partisan_Zorin_C"
+files["test/peer-world.txt"] = fellLine:format(1)
+runWorld(30)
+assert(#copies == 1, "the other player's fighter not shown")
+files["test/peer-world.txt"] = fellLine:format(0)
+runWorld(30)
+assert(blows >= 1, "the copy of a dead fighter was not killed")
+assert(not files["test/world.txt"]:find("H %d+ Cl_Fetisov"), "the killing blow was sent back: " .. files["test/world.txt"])
 os.time, FindFirstOf, FindAllOf = realTime, findFirst, findAllBefore
 print("PASS Lua game API boundary: hand over several fighters, point and step orders, groups, stale and released assignments, client keys")

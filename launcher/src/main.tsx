@@ -54,7 +54,7 @@ type Api = {
   onInvite(listener: (code: string) => void): () => void; overlay(): Promise<void>; play(): Promise<string>;
   onLobbyChanged(listener: () => void): () => void; friends(): Promise<Friend[]>;
   onUpdate(listener: (update: UpdateInfo) => void): () => void; onUpdateProgress(listener: (progress: UpdateProgress) => void): () => void; installUpdate(): Promise<string>; onNotice(listener: (text: string) => void): () => void;
-  logs(): Promise<void>; saveLog(): Promise<void>; settings(value?: Settings): Promise<Settings>;
+  logs(): Promise<void>; collectLogs(): Promise<string>; saveLog(): Promise<void>; settings(value?: Settings): Promise<Settings>;
   updates(): Promise<string>; windowAction(action: "minimize" | "close" | "maximize" | "fullscreen"): Promise<Frame | undefined>;
   onFrame(listener: (frame: Frame) => void): () => void; pickBackground(): Promise<string>; backgroundImage(): Promise<string>;
   resetLook(): Promise<Settings>;
@@ -306,6 +306,8 @@ function App() {
     <footer><span><i className={status?.profile ? "on" : ""} /> {status?.mock ? "Демо · локальные данные" : status?.profile ? "Steam подключён" : "Steam недоступен"}</span>
       <button onClick={() => void act("Оверлей", () => api.overlay())}>Steam Overlay <kbd>Shift + Tab</kbd></button>
       <small>{version} · Неофициальный фанатский проект. Не связан с Alter Games и Daedalic Entertainment.</small>
+      <button className="collect-logs" disabled={!!operation} title="Собрать логи игры, мода и лаунчера в один архив, чтобы отправить его"
+        onClick={() => void act("Собираем логи", () => api.collectLogs())}>Собрать логи</button>
       {update ? <button className="check-updates install-update" disabled={!!operation} title={update.notes}
         onClick={() => void act("Скачиваем обновление", async () => {
           setDownload(undefined);
@@ -318,7 +320,7 @@ function App() {
         <progress value={download.received} max={download.total || undefined} /></div>
       : <><div className="belt" />{operation}…</> : <>{message}<button aria-label="Закрыть уведомление" onClick={() => setMessage("")}>×</button></>}</div>}
     {status?.error && <div className="overlay"><div className="dialog"><h2>Запустите Steam</h2><p>{status.error}</p>
-      <button onClick={() => void act("Подключаем Steam", async () => setStatus(await api.retry()))}>Повторить</button> <button onClick={() => void act("Открываем демо", async () => setStatus(await api.demo()))}>Деморежим</button> <button onClick={() => void act("Журнал", () => api.saveLog())}>Сохранить журнал</button></div></div>}
+      <button onClick={() => void act("Подключаем Steam", async () => setStatus(await api.retry()))}>Повторить</button> <button onClick={() => void act("Открываем демо", async () => setStatus(await api.demo()))}>Деморежим</button> <button onClick={() => void act("Журнал", () => api.saveLog())}>Сохранить журнал</button> <button onClick={() => void act("Собираем логи", () => api.collectLogs())}>Собрать логи</button></div></div>}
     {incoming && !status?.error && <div className="overlay"><div className="dialog"><h2>Приглашение в отряд</h2><p>Код лобби {incoming}</p><button disabled={!!operation} onClick={() => void join(incoming)}>Принять</button> <button onClick={() => setIncoming("")}>Отклонить</button></div></div>}
     {modal && <div className="overlay"><div className="dialog"><div className="panel-title"><h2>{t("Настройки","Settings")}</h2><button onClick={() => void closeSettings()}>×</button></div>
       <fieldset className="look"><legend>{t("Внешний вид", "Appearance")}</legend>
@@ -350,7 +352,7 @@ function App() {
         onChange={e => setSettings({...settings, updateUrl: e.target.value})} /></label>
       <p className="fine">Адрес файла latest.json с описанием новой версии. Пустое поле значит канал проекта на GitHub. Лаунчер проверяет его при запуске и сам ставит обновление вместе с папкой Coop.</p>
       {message && <p role="status">{message}</p>}
-      <button onClick={() => void act("Сохраняем", async () => { setSettings(await api.settings(settings)); setModal(false); })}>Сохранить</button> <button onClick={() => void act("Журнал", () => api.logs())}>Открыть папку логов</button> <button onClick={() => void act("Журнал", () => api.saveLog())}>Сохранить лог</button>
+      <button onClick={() => void act("Сохраняем", async () => { setSettings(await api.settings(settings)); setModal(false); })}>Сохранить</button> <button onClick={() => void act("Собираем логи", () => api.collectLogs())}>Собрать логи</button> <button onClick={() => void act("Журнал", () => api.logs())}>Открыть папку логов</button> <button onClick={() => void act("Журнал", () => api.saveLog())}>Сохранить лог</button>
       <p className="fine">Неофициальный фанатский проект. Не связан с Alter Games и Daedalic Entertainment.</p></div></div>}
   </div>;
 }

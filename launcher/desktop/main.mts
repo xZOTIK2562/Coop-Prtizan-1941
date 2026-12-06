@@ -1,8 +1,8 @@
 import { app, BrowserWindow, dialog, ipcMain, net, shell } from "electron";
 import Store from "electron-store";
 import steamworks from "steamworks.js";
-import { mkdirSync, mkdtempSync, existsSync, appendFileSync, statSync, renameSync, copyFileSync, writeFileSync, readFileSync, rmSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { mkdirSync, mkdtempSync, existsSync, appendFileSync, statSync, renameSync, copyFileSync, writeFileSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { basename, join, dirname } from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { gameId, isGameRunning, launchSteamGame, validateInstalledGame } from "./game.mjs";
@@ -11,6 +11,8 @@ import semver from "semver";
 import { downloadUpdate, fetchManifest, installScript, isNewer, manifestUrl, pickDownload, type UpdateManifest } from "./selfupdate.mjs";
 import { coopPeer, launchBlocker, missions, MockLobbyService, type LobbyService, type LobbyType, type Room } from "./lobbies.mjs";
 import { SteamLobbyService } from "./steam.mjs";
+import { collectLogs, findGameInLibraries, newestLogTime, type LogPlan } from "./logs.mjs";
+import { release as osRelease } from "node:os";
 
 let mock = process.argv.includes("--mock");
 const smoke = mock && process.argv.includes("--smoke");
@@ -22,7 +24,7 @@ const usesGameAppId = Number(process.env.PARTISANS_TEST_APP_ID || process.env.St
 if (smoke) app.setPath("userData", mkdtempSync(join(app.getPath("temp"), "partisans-smoke-")));
 const settings = new Store({ defaults: { volume: 70, language: "ru", region: "Любой", zoom: 1, updateUrl: "",
   theme: "brass", background: "camp", backgroundType: "image/png", dim: 30, motion: true, maximized: false,
-  coopMode: "mirror", discord: "" } });
+  coopMode: "mirror", discord: "", logsCollectedAt: 0 } });
 /** The project's Discord server; a different one can be set in the settings. */
 const defaultDiscord = "https://discord.gg/hzkW9RQ6C2";
 function cleanDiscord(value: unknown): string | undefined {
@@ -143,7 +145,34 @@ function timeout<T>(promise: Promise<T>, message = "Steam не ответил з
   })]).finally(() => clearTimeout(timer));
 }
 
-const coopScript = () => join(process.env.PORTABLE_EXECUTABLE_DIR || dirname(app.getPath("exe")), "Coop", "Launch.ps1");
+const appFolder = () => process.env.PORTABLE_EXECUTABLE_DIR || dirname(app.getPath("exe"));
+const coopScript = () => join(appFolder(), "Coop", "Launch.ps1");
+/** Collected logs: next to the launcher, so they can be sent as one zip or read from Logs\latest. */
+const logsFolder = () => join(appFolder(), "Logs");
+
+async function logPlan(): Promise<LogPlan> {
+  let gameDir: string | undefined;
+  try { if (service instanceof SteamLobbyService) gameDir = service.gameLaunchPaths().installDir; } catch { /* Steam is not running */ }
+  gameDir ??= await findGameInLibraries(["C:\\Program Files (x86)\\Steam", "C:\\Program Files\\Steam"]);
+  const launcherLogs = stateDir && existsSync(stateDir)
+    ? readdirSync(stateDir).filter(name => /\.log(\.\d+)?$/i.test(name)).map(name => join(stateDir, name)) : [];
+  return {
+    launcherLogs, appDir: appFolder(), gameDir, localAppData: process.env.LOCALAPPDATA,
+    extraMailboxRoots: [process.env.PUBLIC ? join(process.env.PUBLIC, "Partisans1941Coop") : "", "C:\\Partisans1941Coop"].filter(Boolean),
+    info: [["Launcher", app.getVersion()], ["Installed version", installed || app.getVersion()], ["Launcher folder", appFolder()],
+      ["Game folder", gameDir ?? "not found"], ["Windows", osRelease()], ["Mode", mock ? "demo" : "steam"]],
+  };
+}
+
+/** After a game session, the launcher collects the logs by itself the next time it starts. */
+async function collectNewLogs() {
+  const plan = await logPlan();
+  const newest = await newestLogTime(plan);
+  if (!newest || newest <= (settings.get("logsCollectedAt") as number ?? 0)) return;
+  const result = await collectLogs(plan, logsFolder());
+  settings.set("logsCollectedAt", Date.now());
+  log(`Logs collected automatically: ${result.files} files in ${result.zip}`);
+}
 const coopAvailable = () => existsSync(coopScript());
 const viaStartupScript = () => process.env.PARTISANS_STEAM_HANDOFF === "1" && Boolean(process.env.PARTISANS_HANDOFF_FILE);
 const powershellPath = () => join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
@@ -338,6 +367,13 @@ const commands: Record<string, (value: any) => unknown> = {
     return room?.mission.id === "campaign" ? `${status} Выбери «Новая игра» или загрузку сохранения в меню игры.` : status;
   },
   logs: async () => { const result = await shell.openPath(stateDir); if (result) throw new Error(result); },
+  "collect-logs": async () => {
+    const result = await collectLogs(await logPlan(), logsFolder());
+    settings.set("logsCollectedAt", Date.now());
+    log(`Logs collected: ${result.files} files in ${result.zip}`);
+    shell.showItemInFolder(result.zip);
+    return `Логи собраны: ${result.files} файлов в архиве Logs\\${basename(result.zip)}. Папка открыта, перетащите архив в чат.`;
+  },
   "save-log": async () => {
     if (!existsSync(logPath)) throw new Error("Журнал пока пуст.");
     const target = await dialog.showSaveDialog(window!, { defaultPath: "Partisans-Launcher.log" });
@@ -493,6 +529,7 @@ else {
     if (!mock && !smoke && !process.argv.includes("--no-update")) {
       setTimeout(() => { lookForUpdate().catch(failure => log("Update check failed: " + String(failure))); }, 4000);
     }
+    if (!smoke) setTimeout(() => { collectNewLogs().catch(failure => log("Collecting logs failed: " + String(failure))); }, 6000);
     await window.loadFile(join(directory, "../dist/index.html"));
     if (smoke) {
       await new Promise(resolve => setTimeout(resolve, 750));
