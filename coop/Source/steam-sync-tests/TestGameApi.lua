@@ -126,7 +126,7 @@ ticks[1]()
 assert(files["test/state.txt"] == "-")
 assert(submit(8, 3, "W:*") == "deadbeef 8 unassigned")
 
-callbacks.F9()
+callbacks.F7()
 assert(files["test/Scan-Host.txt"] and files["test/Scan-Host.txt"]:find("Characters by class", 1, true), "scan file missing")
 -- Client: orders go to the newest host assignment, picked fighters and the cursor point.
 reset()
@@ -138,15 +138,68 @@ callbacks.RMB()
 assert(files["test/outgoing.txt"] == "cafe 4 M:*:5000:-301:12", files["test/outgoing.txt"])
 ticks[1]()
 assert(hudText:find("Бойцы хоста у тебя: 2", 1, true) and hudText:find("Хост передал тебе бойцов: 2", 1, true), hudText)
+-- The bridge takes each order (removes outgoing.txt) only after the host answered the previous one.
 callbacks["2"]()
 callbacks.RMBShift()
-assert(files["test/outgoing.txt"] == "cafe 4 MQ:2:5000:-301:12")
+assert(files["test/outgoing.txt"] == "cafe 4 M:*:5000:-301:12", "the second order waits for the bridge")
+files["test/outgoing.txt"] = nil
+ticks[1]()
+assert(files["test/outgoing.txt"] == "cafe 4 MQ:2:5000:-301:12", files["test/outgoing.txt"])
+files["test/outgoing.txt"] = nil
 callbacks["1"]()
 callbacks.RMB()
 assert(files["test/outgoing.txt"] == "cafe 4 M:1,2:5000:-301:12")
+files["test/outgoing.txt"] = nil
 callbacks["0"]()
 callbacks.DEL()
 assert(files["test/outgoing.txt"] == "cafe 4 X:*")
+-- Quick Shift+right clicks while the bridge is busy: every route point arrives, in order.
+controller.GetHitResultUnderCursorByChannel = function(_, _, _, hit) hit.ImpactPoint = { X = 100, Y = 100, Z = 0 } end
+callbacks.RMBShift()
+controller.GetHitResultUnderCursorByChannel = function(_, _, _, hit) hit.ImpactPoint = { X = 200, Y = 200, Z = 0 } end
+callbacks.RMBShift()
+controller.GetHitResultUnderCursorByChannel = function(_, _, _, hit) hit.ImpactPoint = { X = 300, Y = 300, Z = 0 } end
+callbacks.RMBShift()
+local delivered = {}
+for _ = 1, 5 do
+    files["test/outgoing.txt"] = nil
+    ticks[1]()
+    if files["test/outgoing.txt"] then delivered[#delivered + 1] = files["test/outgoing.txt"] end
+end
+assert(#delivered == 3 and delivered[1] == "cafe 4 MQ:*:100:100:0" and delivered[3] == "cafe 4 MQ:*:300:300:0", table.concat(delivered, " | "))
+-- A new move for the same fighters makes the route points still waiting pointless: only the move is sent.
+callbacks.RMBShift()
+callbacks.RMBShift()
+callbacks.RMB()
+delivered = {}
+for _ = 1, 5 do
+    ticks[1]()
+    if files["test/outgoing.txt"] then delivered[#delivered + 1] = files["test/outgoing.txt"] end
+    files["test/outgoing.txt"] = nil
+end
+assert(#delivered == 2 and delivered[1] == "cafe 4 MQ:*:300:300:0" and delivered[2] == "cafe 4 M:*:300:300:0", table.concat(delivered, " | "))
+-- Orders given for an older handover are dropped, not sent to the new one.
+callbacks.RMBShift()
+callbacks.RMBShift()
+files["test/peer-state.txt"] = "Host state cafe 5 1:100:200:40"
+delivered = {}
+for _ = 1, 5 do
+    files["test/outgoing.txt"] = nil
+    ticks[1]()
+    if files["test/outgoing.txt"] then delivered[#delivered + 1] = files["test/outgoing.txt"] end
+end
+assert(#delivered == 0, table.concat(delivered, " | "))
+files["test/outgoing.txt"] = nil
+controller.GetHitResultUnderCursorByChannel = function(_, _, _, hit) hit.ImpactPoint = { X = 5000.4, Y = -300.6, Z = 12 } end
+-- The bridge replaces peer-state.txt and a read at that moment fails: the last state holds, the click is sent and
+-- the panel does not say that the host took the fighters back (1.3 lost a click and flashed that message).
+ticks[1]()
+files["test/peer-state.txt"] = nil
+callbacks.RMB()
+assert(files["test/outgoing.txt"] == "cafe 5 M:*:5000:-301:12", tostring(files["test/outgoing.txt"]))
+ticks[1]()
+assert(not hudText:find("Хост забрал всех бойцов", 1, true), hudText)
+files["test/outgoing.txt"] = nil
 files["test/peer-state.txt"] = "Host state cafe -"
 files["test/outgoing.txt"] = nil
 callbacks.DEL()
@@ -381,7 +434,7 @@ local gameState = { IsValid = function() return true end, GetFullName = function
     SearchTeamMap = { ForEach = function(_, cb) cb({ get = function() return "TeamA" end }, { get = function() return 3 end }) end } }
 local findAll = FindAllOf
 FindAllOf = function(name) if name == "GameStateBase" then return { gameState } end return findAll(name) end
-callbacks.F9()
+callbacks.F7()
 FindAllOf = findAll
 print = realPrint
 local scanText = files["test/Scan-Host.txt"]
@@ -444,6 +497,14 @@ assert(not files["test/world.txt"]:find("Enemy_P 12.0", 1, true), "remote damage
 files["test/peer-world.txt"] = base:gsub("A 0 0 %-", "A 1 1 -")
 runWorld(12)
 assert(#alertCalls == 1, "host alert not started here once: " .. #alertCalls)
+-- In the game IsAlertInProgress stays false after CallAlertStarted: a new alert counts all the same (1.7.x missed it).
+myState.IsAlertInProgress = false
+files["test/peer-world.txt"] = base:gsub("A 0 0 %-", "A 2 0 -")
+runWorld(12)
+assert(#alertCalls == 2, "a host alert without IsAlertInProgress not started here: " .. #alertCalls)
+files["test/peer-world.txt"] = base:gsub("A 0 0 %-", "A 2 0 -")
+runWorld(12)
+assert(#alertCalls == 2, "the same host alert started twice")
 fakeNow = fakeNow + 60 -- the mission here has been running for a minute
 files["test/peer-world.txt"] = base:gsub("S 77 1", "S 77 2")
 runWorld(12)
@@ -657,5 +718,185 @@ files["test/peer-world.txt"] = fellLine:format(0)
 runWorld(30)
 assert(blows >= 1, "the copy of a dead fighter was not killed")
 assert(not files["test/world.txt"]:find("H %d+ Cl_Fetisov"), "the killing blow was sent back: " .. files["test/world.txt"])
+-- 1.8.0: what the mod writes to the log is checked too.
+local printed = {}
+local realPrint = print
+print = function(text) printed[#printed + 1] = tostring(text) end
+local function logged(pattern)
+    for _, line in ipairs(printed) do if line:find(pattern) then return line end end
+end
+
+-- Host: every order goes through received -> accepted -> passed to the game -> moving -> reached.
+reset(); printed = {}
+local walkerZorin = character("BP_Partisan_Zorin_C_5", 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" }, 0, 0)
+walkerZorin.AddNewAction = function(_, queued, _, keys) walkerZorin.goal = keys.Location_6_561909B34832DD558DB389AC6602BA9A end
+walkerZorin.ClearActionQueue = function() walkerZorin.goal = nil end
+walkerZorin.GetFullName = function() return "BP_Partisan_Zorin_C M1:PersistentLevel.BP_Partisan_Zorin_C_5" end
+characters = { walkerZorin }
+copies = {}
+start("Host", "mirror")
+controller.SelectedPartisans = { walkerZorin }
+callbacks.F5()
+assert(submit(1, 1, "M:1:2000:0:0") == "deadbeef 1 submitted")
+assert(logged("Order 1 received: M:1:2000:0:0") and logged("Order 1 accepted") and logged("Order 1: passed to the game: Zorin goes to 2000,0"))
+walkerZorin.position = { X = 900, Y = 0, Z = 0 }
+ticks[1]()
+assert(logged("Order 1: Zorin is moving"), "moving not logged")
+walkerZorin.position = { X = 1990, Y = 10, Z = 0 }
+ticks[1]()
+assert(logged("Order 1: Zorin reached the point in"), "arrival not logged")
+-- An order that the game never runs is reported after 3 s.
+assert(submit(2, 1, "M:1:-5000:0:0") == "deadbeef 2 submitted")
+for _ = 1, 21 do ticks[1]() end
+assert(logged("Order 2: Zorin did not start moving in 3 s"), "a stuck order not reported")
+-- Shared squad: after F5 the host's world says so and names the handed-over fighters.
+runWorld(6)
+local hostSnapshot = files["test/world.txt"]
+assert(hostSnapshot:find("\nY shared 1", 1, true) and hostSnapshot:find("\nO 1 BP_Partisan_Zorin_C_5", 1, true), hostSnapshot)
+assert(logged("Shared squad: from now"), "shared squad not logged")
+-- The host gives its own order to the handed-over fighter: the newest order wins, both are told.
+callbacks.RMB()
+assert(logged("Conflict: the host gave its own order to handed%-over Zorin"), "conflict not logged")
+assert(logged("Order 2: replaced by the host's own order"), "replaced order still watched")
+-- Player 2's own squad is not copied in a shared squad, and copies made before are removed.
+files["test/peer-world.txt"] = "M ?\nC BP_Partisan_Sanek_C /Game/Chars/BP_Partisan_Sanek.BP_Partisan_Sanek_C\nP Cl_Sanek 50 50 0 0 1 -1 BP_Partisan_Sanek_C"
+runWorld(30)
+assert(#copies == 0, "player 2's squad copied in a shared squad")
+
+-- Player 2, shared squad: own fighters follow the host's, orders go to the selected handed-over ones.
+reset(); printed = {}
+local ownZorin = character("BP_Partisan_Zorin_C_7", 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" }, 600, 100)
+local ownSanek = character("BP_Partisan_Sanek_C_8", 3, { "BP_Partisan_Sanek_C", "BP_Partisan_C" }, 700, 100)
+ownZorin.Controller.MoveToLocation = function(_, dest) ownZorin.walkTo = dest end
+characters = { ownZorin, ownSanek }
+copies = {}
+start("Client", "mirror")
+runWorld(6)
+assert(files["test/world.txt"]:find("P BP_Partisan_Zorin_C_7", 1, true), "own squad not sent before the handover")
+local sharedWorld = "M ?\nC BP_Partisan_Zorin_C /Game/Chars/BP_Partisan_Zorin.BP_Partisan_Zorin_C\nC BP_Partisan_Sanek_C /Game/Chars/BP_Partisan_Sanek.BP_Partisan_Sanek_C\n" ..
+    "S 4000 1\nP H_Zorin_1 100 100 0 0 1 -1 BP_Partisan_Zorin_C\nP H_Sanek_2 200 100 0 0 1 -1 BP_Partisan_Sanek_C\nY shared 3\nO 1 H_Zorin_1"
+files["test/peer-world.txt"] = sharedWorld
+runWorld(30)
+assert(#copies == 0, "copies made although own fighters can follow the host's")
+assert(ownZorin.stopped and ownSanek.stopped, "own fighters not held")
+assert(ownZorin.walkTo and ownZorin.walkTo.X == 100, "own Zorin does not follow the host's Zorin")
+assert(not files["test/world.txt"]:find("\nP ", 1, true), "own squad still sent in a shared squad: " .. files["test/world.txt"])
+assert(logged("own fighters now follow the host's fighters"), "shared squad not logged on player 2")
+ticks[1]()
+assert(hudText:find("общий отряд хоста", 1, true), hudText)
+files["test/peer-state.txt"] = "Host state cafe 3 1:100:100:0"
+controller.SelectedPartisans = { ownZorin }
+callbacks.RMB()
+assert(files["test/outgoing.txt"] == "cafe 3 M:1:5000:-301:12", tostring(files["test/outgoing.txt"]))
+files["test/outgoing.txt"] = nil
+controller.SelectedPartisans = { ownSanek } -- follows the host's Sanek, who was not handed over
+callbacks.RMB()
+assert(files["test/outgoing.txt"] == nil and logged("Order ignored: the selected fighters are the host's"), "an order for the host's fighter was sent")
+controller.SelectedPartisans = { ownZorin, ownSanek }
+callbacks.DEL()
+assert(files["test/outgoing.txt"] == "cafe 3 X:1", tostring(files["test/outgoing.txt"]))
+files["test/outgoing.txt"] = nil
+-- The host's Zorin died: our Zorin, who follows it, dies too.
+local killedHere = 0
+statics.ApplyPointDamage = function(_, target) if target == ownZorin then killedHere = killedHere + 1 end end
+files["test/peer-world.txt"] = sharedWorld:gsub("H_Zorin_1 100 100 0 0 1", "H_Zorin_1 100 100 0 0 0")
+runWorld(10)
+assert(killedHere >= 1, "the host's dead fighter did not die here")
+-- Sync checks: at the same PC-clock seconds on both sides, fighters named the same way.
+fakeNow = 6000
+for _ = 1, 3 do ticks[#ticks]() end
+local header = logged("^%[PartisansSecondFighter%] Sync check %d+ %(timer%) t=6000 Client map=")
+assert(header and header:find("squad=shared", 1, true), tostring(header))
+local fightersLine = logged("Sync fighters %d+: ")
+assert(fightersLine and fightersLine:find("h%.Zorin %-?%d+ %-?%d+ %-?%d+ [01] %-?%d+") and fightersLine:find("h.Sanek ", 1, true)
+    and not fightersLine:find("g.", 1, true), tostring(fightersLine))
+-- Death screen: the host's button press is logged and sent; player 2's game presses the same button on its own
+-- death screen, and the host's restart that follows is not repeated on top of that load.
+local buttonEvent = "BndEvt__NewGame_K2Node_ComponentBoundEvent_1_OnButtonClickedEvent__DelegateSignature"
+local function deathScreen(pressed)
+    local class = { IsValid = function() return true end, GetFName = function() return fakeName("DeadScreen_C") end,
+        GetFullName = function() return "WidgetBlueprintGeneratedClass /Game/UI/DeadScreen.DeadScreen_C" end,
+        GetSuperStruct = function() return nil end, ForEachProperty = function() end,
+        ForEachFunction = function(_, cb)
+            for _, name in ipairs({ buttonEvent, "ExecuteUbergraph_DeadScreen", "Construct" }) do
+                cb({ GetFName = function() return fakeName(name) end })
+            end
+        end }
+    local screen = { IsValid = function() return true end, GetFName = function() return fakeName("DeadScreen_C_1") end,
+        GetClass = function() return class end }
+    screen[buttonEvent] = function() pressed[#pressed + 1] = buttonEvent end
+    return screen
+end
+local instance = { IsValid = function() return true end, GetFName = function() return fakeName("GI") end,
+    GetClass = function() return { IsValid = function() return true end, GetFName = function() return fakeName("Partisans_GameInstance_C") end,
+        GetFullName = function() return "BlueprintGeneratedClass /Game/GI.Partisans_GameInstance_C" end,
+        GetSuperStruct = function() return nil end, ForEachFunction = function() end,
+        ForEachProperty = function(_, cb)
+            for _, p in ipairs({ { "CurrentSaveName", "StrProperty" }, { "LoadSaveMap", "BoolProperty" } }) do
+                cb({ GetFName = function() return fakeName(p[1]) end, GetClass = function() return { GetFName = function() return fakeName(p[2]) end } end })
+            end
+        end } end,
+    CurrentSaveName = { ToString = function() return "TemporarySave" end }, LoadSaveMap = false }
+local screenState = { IsValid = function() return true end, IsAlertInProgress = false, CurrentDeadScreen = nil }
+local findBeforeScreen = FindFirstOf
+FindFirstOf = function(name)
+    if name == "Partisans_GameState_C" then return screenState end
+    if name == "Partisans_GameInstance_C" then return instance end
+    return findBeforeScreen(name)
+end
+reset(); printed = {}
+characters = { character("BP_Partisan_Zorin_C_9", 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" }, 0, 0) }
+copies = {}
+local hostPressed = {}
+screenState.CurrentDeadScreen = deathScreen(hostPressed)
+start("Host", "mirror")
+runWorld(25)
+assert(logged("Death screen shown: DeadScreen_C"), "death screen not seen")
+assert(logged("Death screen functions: .*BndEvt__NewGame"), "death screen functions not listed in full")
+local buttonHook = hooks["/Game/UI/DeadScreen.DeadScreen_C:" .. buttonEvent]
+assert(buttonHook and not hooks["/Game/UI/DeadScreen.DeadScreen_C:ExecuteUbergraph_DeadScreen"], "button events not hooked")
+buttonHook({ get = function() return screenState.CurrentDeadScreen end })
+assert(logged("Death screen button: " .. buttonEvent .. " %(sent to player 2 as press 1%)"), "button press not logged")
+assert(logged("Save state %(button%): .*CurrentSaveName=TemporarySave"), "save names not logged")
+assert(files["test/world.txt"]:find("\nB 1 " .. buttonEvent, 1, true), files["test/world.txt"])
+screenState.CurrentDeadScreen = nil
+runWorld(25)
+assert(logged("Death screen closed: events " .. buttonEvent .. " x1"), "death screen events not summed up")
+-- Player 2: a press made before its world was seen is not repeated; a new one presses the same button here.
+reset(); printed = {}
+characters = { character("BP_Partisan_Zorin_C_5", 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" }, 0, 0) }
+copies = {}
+local pressedHere = {}
+restarts = {}
+statics.OpenLevel = function(_, _, level) restarts[#restarts + 1] = level end
+start("Client", "mirror")
+local screenSide = hostSide .. "\nB %d " .. buttonEvent
+files["test/peer-world.txt"] = screenSide:format(1, 1, 4)
+runWorld(30)
+screenState.CurrentDeadScreen = deathScreen(pressedHere)
+fakeNow = fakeNow + 120
+runWorld(20)
+assert(#pressedHere == 0, "an old press of the host was repeated")
+files["test/peer-world.txt"] = screenSide:format(1, 1, 5)
+runWorld(12)
+assert(#pressedHere == 1 and logged("The host pressed " .. buttonEvent .. " on its death screen: pressed it here too"), "the host's button not pressed here")
+files["test/peer-world.txt"] = screenSide:format(2, 2, 5) -- the host's game loaded its save
+runWorld(20)
+assert(#restarts == 0 and logged("this game pressed the same death screen button"), "the host's restart repeated over the load")
+assert(#pressedHere == 1, "the same press repeated")
+-- No death screen here: the host's restart is followed as before.
+screenState.CurrentDeadScreen = nil
+fakeNow = fakeNow + 120
+files["test/peer-world.txt"] = screenSide:format(2, 2, 6)
+runWorld(12)
+assert(logged("there is none here: the host's restart is followed as before"), "a missing death screen not logged")
+files["test/peer-world.txt"] = screenSide:format(3, 3, 6)
+runWorld(20)
+assert(#restarts == 1, "the host's restart not followed without a death screen here")
+FindFirstOf = findBeforeScreen
+-- F9 is the game's quick load: the scan moved to F7 and F9 is left to the game.
+assert(callbacks.F7 and not callbacks.F9, "the scan still on F9")
+print = realPrint
+
 os.time, FindFirstOf, FindAllOf = realTime, findFirst, findAllBefore
 print("PASS Lua game API boundary: hand over several fighters, point and step orders, groups, stale and released assignments, client keys")

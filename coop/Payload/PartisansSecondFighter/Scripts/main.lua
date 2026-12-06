@@ -23,6 +23,7 @@ local paths = {
 local function log(message)
     print("[PartisansSecondFighter] " .. message .. "\n")
 end
+local showEvent -- the HUD's event line, set in the HUD section (used earlier by the world code)
 
 -- Controls. Change the keys here if they clash with something. Each entry: key name and optional
 -- modifiers ("SHIFT", "CONTROL", "ALT"). Key names: https://docs.ue4ss.com/lua-api/table-definitions/key.html
@@ -38,7 +39,9 @@ local controls = {
     pick       = { "ONE", "TWO", "THREE", "FOUR", "FIVE", "SIX" }, -- pick or unpick fighter 1..6
     -- both
     hud        = { "F8" },                         -- show or hide the co-op panel
-    scan       = { "F9" },                         -- write the enemy/objective scan file
+    scan       = { "F7" },                         -- write the enemy/objective scan file
+    -- Not F9: that is the game's quick load (1.7.2 used it, and pressing it reloaded the mission for both players).
+    -- F5 is also the game's quick save: handing fighters over saves the game as well, which does no harm.
     skipIntro  = { "SPACE", "RETURN", "ESCAPE", "LEFT_MOUSE_BUTTON" }, -- each of these skips the logos at start
 }
 
@@ -54,6 +57,13 @@ local share = {
 -- "mirror" (each player runs the mission, see the world section) or "join"; Launch.ps1 fills it in.
 local coopMode = "__COOP_MODE__"
 if coopMode ~= "join" then coopMode = "mirror" end
+-- Shared squad (mirror mode only). Until the host hands fighters over, each player leads their own squad. Once
+-- the host presses F5, there is one squad until the mission is restarted: the host's. Player 2's own fighters
+-- follow the host's (puppets), and player 2's orders for the handed-over fighters run in the host's game through
+-- AddNewAction. The host announces it in world.txt ("Y shared <assignment>", "O <slot> <fighter>").
+local shared = { on = false, owners = {}, generation = nil, logged = {} }
+-- Sync checks (see the sync check section): filled in there, asked for earlier (alert, death, handover).
+local checks = { number = 0, lastSecond = 0, wanted = nil, wantedAt = 0, described = false, health = {}, speed = nil }
 
 local function bind(key, callback, shift)
     if key == nil then return end
@@ -163,6 +173,11 @@ local function handOverSelected()
     end
     if added > 0 then assignment.generation = assignment.generation + 1 end
     log("Player 2 now controls " .. assignedCount() .. " fighter(s), assignment " .. assignment.generation)
+    if added > 0 then checks.want("handover") end
+    if added > 0 and coopMode == "mirror" and not shared.on then
+        shared.on = true
+        log("Shared squad: from now until the mission restarts both games show the host's squad; player 2's own fighters follow it")
+    end
 end
 
 local function releaseFighters()
@@ -184,38 +199,109 @@ local function releaseFighters()
         released = assignedCount()
         assignment.fighters = {}
     end
-    if released > 0 then assignment.generation = assignment.generation + 1 end
+    if released > 0 then assignment.generation = assignment.generation + 1; checks.want("handover") end
     log("Took back " .. released .. " fighter(s). Player 2 keeps " .. assignedCount() .. ".")
-end
-
-local function targets(slots)
-    local list = {}
-    for slot = 1, maxSlots do
-        local wanted = slots == nil
-        if slots then
-            for _, value in ipairs(slots) do
-                if value == slot then wanted = true end
-            end
-        end
-        if wanted and assignment.fighters[slot] then list[#list + 1] = assignment.fighters[slot].actor end
-    end
-    return list
 end
 
 local function moveTo(actor, queued, x, y, z)
     actor:AddNewAction(queued, 1, { [moveLocation] = { X = x, Y = y, Z = z }, [doubleClick] = false }, false, 0)
 end
 
-local function apply(target, command)
+-- Every order of player 2 goes through these stages, each logged with the order number from the bridge:
+-- received -> accepted or rejected (stale assignment, fighter not handed over, bad command) -> passed to the
+-- game (AddNewAction / ClearActionQueue) -> moving -> reached the point, stopped short, or never started.
+local orderBook = { watch = {}, tick = 0.15 } -- slot -> { serial, name, target, queue, ticks, moved, still, last }
+function orderBook.short(actor)
+    local ok, name = pcall(function() return actor:GetClass():GetFName():ToString() end)
+    if not ok or type(name) ~= "string" then
+        ok, name = pcall(function() return actor:GetFullName():match("^(%S+)") end)
+    end
+    name = ok and type(name) == "string" and name or "?"
+    return (name:gsub("^BP_Partisan_", ""):gsub("_C$", ""))
+end
+
+function orderBook.track(slot, actor, serial, queued, x, y, z)
+    local point = { X = x, Y = y, Z = z, serial = serial }
+    local current = orderBook.watch[slot]
+    if queued and current then
+        current.queue[#current.queue + 1] = point
+        return
+    end
+    orderBook.watch[slot] = { serial = serial, name = orderBook.short(actor), target = point, queue = {}, ticks = 0,
+        moved = false, still = 0, last = actor:K2_GetActorLocation() }
+end
+
+function orderBook.check()
+    for slot, watch in pairs(orderBook.watch) do
+        local fighter = assignment.fighters[slot]
+        if not fighter or not fighter.actor:IsValid() then
+            log(string.format("Order %d: %s is no longer handed over or is gone, the order is over", watch.serial, watch.name))
+            orderBook.watch[slot] = nil
+        else
+            local position = fighter.actor:K2_GetActorLocation()
+            watch.ticks = watch.ticks + 1
+            local step = (position.X - watch.last.X) ^ 2 + (position.Y - watch.last.Y) ^ 2
+            watch.last = position
+            if step > 5 * 5 then
+                if not watch.moved then log(string.format("Order %d: %s is moving", watch.serial, watch.name)) end
+                watch.moved, watch.still = true, 0
+            else
+                watch.still = watch.still + 1
+            end
+            local target = watch.target
+            local distance = math.sqrt((position.X - target.X) ^ 2 + (position.Y - target.Y) ^ 2)
+            local seconds = watch.ticks * orderBook.tick
+            local finished
+            if distance <= 150 then
+                log(string.format("Order %d: %s reached the point in %.1f s", target.serial, watch.name, seconds))
+                finished = true
+            elseif not watch.moved and watch.ticks == 20 then
+                log(string.format("Order %d: %s did not start moving in 3 s (%d away from the point)", target.serial, watch.name, math.floor(distance)))
+            elseif watch.moved and watch.still >= 34 then
+                log(string.format("Order %d: %s stopped %d away from the point after %.1f s", target.serial, watch.name, math.floor(distance), seconds))
+                finished = true
+            elseif watch.ticks >= 600 then
+                log(string.format("Order %d: %s did not reach the point in 90 s (%d away)", target.serial, watch.name, math.floor(distance)))
+                finished = true
+            end
+            if finished then
+                local nextPoint = table.remove(watch.queue, 1)
+                if nextPoint then
+                    watch.target, watch.ticks, watch.moved, watch.still = nextPoint, 0, false, 0
+                else
+                    orderBook.watch[slot] = nil
+                end
+            end
+        end
+    end
+end
+
+local function apply(target, command, serial)
+    serial = tonumber(serial) or 0
     validateAssignment()
     if assignedCount() == 0 then return "unassigned" end
     if target ~= tostring(assignment.generation) then return "stale" end
     local kind, slotText, rest = command:match("^(%u+):([%d,%*]+):?(.*)$")
     if not kind then return "error" end
-    local actors = targets(parseSlots(slotText))
+    local slots = parseSlots(slotText)
+    local actors, actorSlots = {}, {}
+    for slot = 1, maxSlots do
+        local wanted = slots == nil
+        for _, value in ipairs(slots or {}) do if value == slot then wanted = true end end
+        if wanted and assignment.fighters[slot] then
+            actors[#actors + 1] = assignment.fighters[slot].actor
+            actorSlots[#actorSlots + 1] = slot
+        end
+    end
     if #actors == 0 then return "unassigned" end
+    local names = {}
+    for index, actor in ipairs(actors) do names[index] = orderBook.short(actor) end
     if kind == "X" then
-        for _, actor in ipairs(actors) do actor:ClearActionQueue() end
+        for index, actor in ipairs(actors) do
+            actor:ClearActionQueue()
+            orderBook.watch[actorSlots[index]] = nil
+        end
+        log(string.format("Order %d: passed to the game: route cleared for %s", serial, table.concat(names, ", ")))
     elseif kind == "M" or kind == "MQ" then
         local x, y, z = rest:match("^(%-?%d+):(%-?%d+):(%-?%d+)$")
         if not x then return "error" end
@@ -224,24 +310,29 @@ local function apply(target, command)
         for index, actor in ipairs(actors) do
             local ring = index == 1 and 0 or 120
             local angle = (index - 2) * (2 * math.pi / math.max(#actors - 1, 1))
-            moveTo(actor, kind == "MQ", x + ring * math.cos(angle), y + ring * math.sin(angle), z)
+            local px, py = x + ring * math.cos(angle), y + ring * math.sin(angle)
+            moveTo(actor, kind == "MQ", px, py, z)
+            orderBook.track(actorSlots[index], actor, serial, kind == "MQ", px, py, z)
         end
+        log(string.format("Order %d: passed to the game: %s %s to %d,%d", serial, table.concat(names, ", "),
+            kind == "MQ" and "adds a route point" or "goes", x, y))
     else
         local queued = #kind == 2 and kind:sub(1, 1) == "Q"
         local delta = steps[kind:sub(-1)]
         if not delta then return "error" end
-        for _, actor in ipairs(actors) do
+        for index, actor in ipairs(actors) do
             local location = actor:K2_GetActorLocation()
             moveTo(actor, queued, location.X + delta[1], location.Y + delta[2], location.Z)
+            orderBook.track(actorSlots[index], actor, serial, queued, location.X + delta[1], location.Y + delta[2], location.Z)
         end
+        log(string.format("Order %d: passed to the game: %s step %s", serial, table.concat(names, ", "), kind))
     end
     return "submitted"
 end
 
-local lastState
-local pendingReceipt
 local function hostTick()
     validateAssignment()
+    pcall(orderBook.check)
     local state = "-"
     if assignedCount() > 0 then
         local parts = { tostring(assignment.generation) }
@@ -255,10 +346,10 @@ local function hostTick()
         end
         state = table.concat(parts, " ")
     end
-    if state ~= lastState and write(paths.state, state, true) then lastState = state end
+    if state ~= orderBook.lastState and write(paths.state, state, true) then orderBook.lastState = state end
 
-    if pendingReceipt then
-        if write(paths.receipt, pendingReceipt, false) then pendingReceipt = nil end
+    if orderBook.pendingReceipt then
+        if write(paths.receipt, orderBook.pendingReceipt, false) then orderBook.pendingReceipt = nil end
         return
     end
     local claimed = paths.incoming .. ".reading"
@@ -268,26 +359,66 @@ local function hostTick()
     if not message then return end
     local client, serial, target, command = message:match("^(%x+) (%d+) (%d+) (%S+)$")
     if not client then return end
-    local ok, result = pcall(apply, target, command)
+    log(string.format("Order %s received: %s (assignment %s, current %d)", serial, command, target, assignment.generation))
+    local ok, result = pcall(apply, target, command, serial)
     if not ok then log(tostring(result)); result = "error" end
-    pendingReceipt = client .. " " .. serial .. " " .. result
-    if write(paths.receipt, pendingReceipt, false) then pendingReceipt = nil end
-    log(string.format("Command %s assignment %s %s: %s", serial, target, command, result))
+    orderBook.pendingReceipt = client .. " " .. serial .. " " .. result
+    if write(paths.receipt, orderBook.pendingReceipt, false) then orderBook.pendingReceipt = nil end
+    local verdicts = { submitted = "accepted", stale = "rejected: it was given for an older handover",
+        unassigned = "rejected: these fighters are not handed over", error = "rejected: the command is broken" }
+    log(string.format("Order %s %s", serial, verdicts[result] or result))
+end
+
+-- One fighter, two players: a handed-over fighter obeys the newest order, whoever gave it. The host's own right
+-- click on such a fighter is noted (log and a hint), and the order of player 2 that it replaced stops being watched.
+function orderBook.hostOrder()
+    if assignedCount() == 0 then return end
+    local controller = partisanController()
+    if not controller then return end
+    local selection = controller.SelectedPartisans
+    local names = {}
+    for index = 1, #selection do
+        local actor = selection[index]
+        local full = actor and actor:IsValid() and actor:GetFullName()
+        for slot, fighter in pairs(assignment.fighters) do
+            if full and fighter.name == full then
+                names[#names + 1] = orderBook.short(actor)
+                local watch = orderBook.watch[slot]
+                if watch then
+                    log(string.format("Order %d: replaced by the host's own order", watch.target.serial))
+                    orderBook.watch[slot] = nil
+                end
+            end
+        end
+    end
+    if #names > 0 then
+        log("Conflict: the host gave its own order to handed-over " .. table.concat(names, ", ") .. "; the newest order wins")
+        if showEvent then showEvent("Этот боец у друга: твой приказ заменил его приказ (выполняется последний)") end
+    end
 end
 
 -- -------------------------------------------------------------- client --
 local chosen = {}   -- slots player 2 is ordering right now; empty = all handed-over fighters
 
+-- The bridge replaces peer-state.txt twice a second; a read at that very moment fails on Windows. In a joined
+-- game in 1.3 that made the panel say "the host took all fighters" for half a second and a click in that moment
+-- was lost ("Waiting for the host to hand over fighters"). A failed read keeps the last state for 3 seconds.
+local lastHostState = { state = nil, at = 0 }
 local function hostState()
     local text = read(paths.peerState)
-    if not text then return nil end
+    if not text then
+        if lastHostState.state and os.time() - lastHostState.at <= 3 then return lastHostState.state end
+        return nil
+    end
     local hostId, generation, rest = text:match("^Host state (%x+) (%d+) ?(.*)$")
-    if not hostId then return nil end
-    local fighters = {}
+    if not hostId then lastHostState.state = nil; return nil end
+    local fighters, count = {}, 0
     for slot, x, y, z in rest:gmatch("([1-6]):(%-?%d+):(%-?%d+):(%-?%d+)") do
         fighters[tonumber(slot)] = { X = tonumber(x), Y = tonumber(y), Z = tonumber(z) }
+        count = count + 1
     end
-    return { host = hostId, generation = generation, fighters = fighters }
+    lastHostState.state, lastHostState.at = { host = hostId, generation = generation, fighters = fighters, count = count }, os.time()
+    return lastHostState.state
 end
 
 local function slotText()
@@ -303,13 +434,61 @@ local function inMission()
     return world and world:IsValid() and not world:GetFullName():find("/Game/GameMap/Menu/MenuLvl", 1, true)
 end
 
+-- Orders wait here until the bridge has taken the previous one (it takes the next only after the host's answer),
+-- so quick Shift+right clicks are not lost. A new move or stop for the same fighters makes their older waiting
+-- orders pointless: those are dropped. Orders waiting for more than 10 s or given for an older handover too.
+local outbox = { pending = {}, number = 0 }
+function outbox.covers(new, old) -- does an order for the slots `new` replace one for the slots `old`?
+    if new == "*" then return true end
+    if old == "*" then return false end
+    for slot in old:gmatch("%d") do
+        if not new:find(slot, 1, true) then return false end
+    end
+    return true
+end
+function outbox.flush()
+    while #outbox.pending > 0 do
+        if read(paths.outgoing) then return end -- the bridge has not taken the previous order yet
+        local state = hostState()
+        if not state then return end
+        local order = table.remove(outbox.pending, 1)
+        if order.generation ~= state.generation then
+            log(string.format("Order #%d %s dropped: the host changed the handed-over fighters", order.number, order.command))
+        elseif os.time() - order.at > 10 then
+            log(string.format("Order #%d %s dropped: the bridge did not take it in 10 s", order.number, order.command))
+        else
+            write(paths.outgoing, state.host .. " " .. state.generation .. " " .. order.command, true)
+            log(string.format("Order #%d handed to the bridge: %s (handover %s)", order.number, order.command, state.generation))
+            return
+        end
+    end
+end
+
 local function send(command)
     if not inMission() then error("Join the mission before giving orders") end
     local state = hostState()
     if not state then error("Waiting for the host to hand over fighters") end
-    -- The newest order replaces one that the bridge has not picked up yet.
-    write(paths.outgoing, state.host .. " " .. state.generation .. " " .. command, true)
-    log("Order " .. command)
+    outbox.number = outbox.number + 1
+    local kind, slots = command:match("^(%u+):([^:]+)")
+    if kind == "M" or kind == "X" then
+        local keep = {}
+        for _, order in ipairs(outbox.pending) do
+            if outbox.covers(slots, order.slots) then
+                log(string.format("Order #%d %s dropped: order #%d replaces it", order.number, order.command, outbox.number))
+            else
+                keep[#keep + 1] = order
+            end
+        end
+        outbox.pending = keep
+    end
+    if #outbox.pending >= 16 then
+        local order = table.remove(outbox.pending, 1)
+        log(string.format("Order #%d %s dropped: too many orders waiting", order.number, order.command))
+    end
+    outbox.pending[#outbox.pending + 1] = { number = outbox.number, command = command, slots = slots or "*",
+        generation = state.generation, at = os.time() }
+    log(string.format("Order #%d given: %s", outbox.number, command))
+    outbox.flush()
 end
 
 local function cursorPoint()
@@ -330,6 +509,22 @@ local function quiet(key, message) -- the same hint at most once per 10 s
     if os.time() - (quietAt[key] or 0) >= 10 then quietAt[key] = os.time(); log(message) end
 end
 
+-- Which handed-over fighters an order is for. In a shared squad: the fighters player 2 selected in the game
+-- (each one is the host's fighter it follows); otherwise the ones picked with 1..6 (none picked: all).
+-- outbox.selected is set in the world section: it returns the slots and how many selected fighters stay the host's.
+local function orderSlots()
+    if shared.on and outbox.selected then
+        local slots, hostOnly = outbox.selected()
+        if #slots > 0 then return table.concat(slots, ",") end
+        if hostOnly > 0 then
+            quiet("hostOnly", "Order ignored: the selected fighters are the host's, not handed over")
+            if showEvent then showEvent("Эти бойцы у хоста. Попроси передать их (F5) или выбери своих") end
+            return nil
+        end
+    end
+    return slotText()
+end
+
 local function moveToCursor(queued)
     -- Right click also works in menus and before the host hands over fighters: stay silent there.
     if not inMission() then return end
@@ -338,9 +533,11 @@ local function moveToCursor(queued)
         if coopMode == "mirror" then return end
         return quiet("wait", "Right click ignored: the host has not handed over fighters yet")
     end
+    local slots = orderSlots()
+    if not slots then return end
     local x, y, z = cursorPoint()
     if not x then return quiet("cursor", "Right click ignored: nothing under the cursor") end
-    send(string.format("%s:%s:%d:%d:%d", queued and "MQ" or "M", slotText(),
+    send(string.format("%s:%s:%d:%d:%d", queued and "MQ" or "M", slots,
         math.floor(x + 0.5), math.floor(y + 0.5), math.floor(z + 0.5)))
 end
 
@@ -365,6 +562,8 @@ end
 -- Every ~300 ms each side writes world.txt; the bridge streams it, the other side reads peer-world.txt.
 -- Lines: "M <map>", "C <class> <class path>", "<kind> <name> x y z yaw alive hp <class>" with kind
 -- P = partisan, E = enemy, N = anyone else, and "K <name>" = player 2 killed this enemy of the host.
+-- "B <n> <function>": the host pressed a button on its death screen (n counts the presses, the function is the
+-- button's event in the death screen widget); player 2's game presses the same button on its own death screen.
 local ROLE_AUTHORITY = 3
 local lifeProbe = {}      -- class name -> { name = property, kind = "dead" | "alive" | "health" } or false
 local classChains = {}    -- class name -> { [ancestor class name] = true }
@@ -450,6 +649,7 @@ local function hookGame()
                     if name and not deaths[name] then
                         deaths[name] = true
                         log("Death: " .. name)
+                        checks.want("death")
                     end
                 elseif kind == "damage" then
                     local got, damage = pcall(function() return first:get() end)
@@ -617,6 +817,10 @@ local function resetView(map, sameWorld)
         end
     end
     if map and not sameWorld then worldSerial = worldSerial + 1 end
+    if not sameWorld and shared.on and view and view.map then -- a mission was running: this is a new one
+        log("Shared squad ends with this world: each player leads their own squad again until the host presses F5")
+        shared.on, shared.owners, shared.generation = false, {}, nil
+    end
     local old = view
     view = { map = map, worldKey = map and worldKey(map), entries = {}, holdHidden = {}, damages = {}, lastDamage = 0, alertSeen = nil, copies = {}, bound = {}, hiddenByUs = {}, failedClass = {}, index = {}, indexedAt = -100,
         tick = 0, lastText = nil, peerMap = nil, kills = {}, killsDone = {}, statsLoggedAt = 0,
@@ -726,7 +930,7 @@ local function holdPuppet(actor, state, enemy)
             for _, key in ipairs(puppetKeyNames) do pcall(function() blackboard:ClearValue(key) end) end
         end)
     end
-    if (state.restarts or 0) >= 3 then
+    if (state.restarts or 0) >= 3 and not state.keep then
         -- The game keeps waking it up: take its controller away for good (it then slides instead of walking).
         state.released = true
         pcall(function() controller:UnPossess() end)
@@ -924,8 +1128,11 @@ end
 
 -- The host's alert: counted per world, so player 2 starts each one once.
 local alert = { count = 0, argument = "-" }
+-- The host's death screen buttons (see "B" above), counted so that player 2 presses each one once.
+local deathButton = { count = 0, fn = nil }
 onAlert = function(_, argument)
     alert.count = alert.count + 1
+    checks.want("alert")
     local kind = type(argument)
     if kind == "number" or kind == "boolean" then alert.argument = "n:" .. tostring(argument)
     elseif argument ~= nil and fname(argument) then alert.argument = "o:" .. fname(argument)
@@ -1422,7 +1629,9 @@ local function writeWorld()
         if name and not name:find("%s") and not view.copies[name] and not copyNames[name] then
             local kind = kindOf(actor)
             local class, path = classPath(actor)
-            if (kind == "P" or withOthers) and not ignoredClass(class) then
+            -- In a shared squad player 2's fighters only follow the host's: they are not sent as a squad of its own.
+            local followsHost = kind == "P" and role ~= "Host" and shared.on
+            if (kind == "P" or withOthers) and not followsHost and not ignoredClass(class) then
                 local position = actor:K2_GetActorLocation()
                 local rotation = actor:K2_GetActorRotation()
                 local alive, health = lifeOf(actor, name)
@@ -1452,6 +1661,17 @@ local function writeWorld()
     end
     view.damages = keep
     if role == "Host" and share.alert then lines[#lines + 1] = hostAlertLine() end
+    if role == "Host" and share.restart and deathButton.fn then
+        lines[#lines + 1] = "B " .. deathButton.count .. " " .. deathButton.fn
+    end
+    if role == "Host" and coopMode == "mirror" and shared.on then
+        lines[#lines + 1] = "Y shared " .. assignment.generation
+        for slot = 1, maxSlots do
+            local fighter = assignment.fighters[slot]
+            local name = fighter and fighter.actor:IsValid() and fname(fighter.actor)
+            if name then lines[#lines + 1] = "O " .. slot .. " " .. name end
+        end
+    end
     articyLines(lines)
     local text = escape(table.concat(lines, "\n"))
     if text ~= lastWorld and write(paths.world, text, true) then lastWorld = text end
@@ -1487,9 +1707,10 @@ local function sweepLeftoverCopies()
     end
 end
 
--- The nearest local enemy of the same class that is not bound to a host enemy yet.
-local function nearestFree(class, x, y)
-    local best, bestName, bestDistance = nil, nil, 2500 * 2500
+-- The nearest local character of the same class that is not bound to one of the other side yet.
+local function nearestFree(class, x, y, radius)
+    radius = radius or 2500
+    local best, bestName, bestDistance = nil, nil, radius * radius
     for name, actor in pairs(view.index) do
         if not view.bound[name] and not view.copies[name] and not copyNames[name] and actor:IsValid() and className(actor) == class then
             local position = actor:K2_GetActorLocation()
@@ -1531,7 +1752,8 @@ local function readPeerWorld()
     view.tick = view.tick + 1
     if view.tick - view.indexedAt >= 8 then reindex(); sweepLeftoverCopies() end
     local classes, entries, killed, hits, damages, articy = {}, {}, {}, {}, {}, {}
-    local peerSession, peerSerial, hostAlert
+    local peerSession, peerSerial, hostAlert, peerShared, hostButton
+    local owners = {}
     view.peerMap = nil
     for line in text:gmatch("[^\r\n]+") do
         local first = line:sub(1, 2)
@@ -1552,9 +1774,17 @@ local function readPeerWorld()
         elseif first == "S " then
             local session, serial = line:match("^S (%S+) (%d+)")
             peerSession, peerSerial = session, tonumber(serial)
+        elseif first == "Y " then
+            peerShared = tonumber(line:match("^Y shared (%d+)"))
+        elseif first == "O " then
+            local slot, name = line:match("^O ([1-6]) (%S+)")
+            if slot then owners[name] = tonumber(slot) end
         elseif first == "A " then
             local count, active, argument = line:match("^A (%d+) ([01]) (%S+)")
             if count then hostAlert = { count = tonumber(count), active = active == "1", argument = argument } end
+        elseif first == "B " then
+            local count, fn = line:match("^B (%d+) ([%w_]+)")
+            if count then hostButton = { count = tonumber(count), fn = fn } end
         else
             local entry = { line:match("^([PEN]) (%S+) (%-?%d+) (%-?%d+) (%-?%d+) (%-?%d+) ([01]) (%-?%d+) ?(%S*)") }
             if entry[1] then entries[#entries + 1] = entry end
@@ -1567,13 +1797,55 @@ local function readPeerWorld()
         if view.peerSession then view.lastHit, view.lastDamage, gv.lastIn = 0, 0, 0 end
         view.peerSession, view.hostSerial = peerSession, nil
     end
+    -- The host handed fighters over: from now on this game shows the host's squad with player 2's own fighters.
+    if role ~= "Host" and mirrorMode and sameMap and peerShared and not shared.on then
+        shared.on = true
+        log("The host made the squad shared (handover " .. peerShared .. "): own fighters now follow the host's fighters")
+        if showEvent then showEvent("Отряд общий: твои бойцы повторяют бойцов хоста, приказы переданным бойцам идут через хоста") end
+        for key, entry in pairs(view.entries) do
+            if entry.squad and entry.copy then -- a copy of the host's fighter gives way to our own fighter
+                pcall(function() entry.actor:K2_DestroyActor() end)
+                dropEntry(key, entry)
+            end
+        end
+    end
+    if role ~= "Host" then shared.owners, shared.generation = owners, peerShared end
+    -- The host pressed a button on its death screen ("Last save", "Restart", ...): the same button is pressed on
+    -- player 2's death screen, so each game loads its own last save point the way the game does it. Presses made
+    -- before this world was seen here are not repeated.
+    if role ~= "Host" and mirrorMode and share.restart and view.peerMap == map then
+        if view.buttonSeen == nil then
+            view.buttonSeen = hostButton and hostButton.count or 0
+        elseif hostButton and hostButton.count > view.buttonSeen then
+            view.buttonSeen = hostButton.count
+            local screen
+            pcall(function() screen = validObject(gameState().CurrentDeadScreen) end)
+            if screen then
+                local ok, err = pcall(function() return screen[hostButton.fn](screen) end)
+                if ok then
+                    log("The host pressed " .. hostButton.fn .. " on its death screen: pressed it here too")
+                    if showEvent then showEvent("Хост нажал кнопку на экране смерти: у тебя нажата та же") end
+                    -- The load that follows is this game's own: the host's restart is not repeated on top of it.
+                    if not hostButton.fn:find("LoadMenu", 1, true) then view.pressedLikeHost = os.time() end
+                else
+                    log("The host pressed " .. hostButton.fn .. " on its death screen; pressing it here failed: " .. tostring(err))
+                end
+            else
+                log("The host pressed " .. hostButton.fn .. " on its death screen; there is none here: the host's restart is followed as before")
+            end
+        end
+    end
     -- The host restarted the mission (death screen, "restart"): player 2 restarts it too.
     if role ~= "Host" and mirrorMode and peerSerial then
         if not view.hostSerial then view.hostSerial = peerSerial
         elseif peerSerial > view.hostSerial then
             view.hostSerial = peerSerial
             local age = os.time() - (view.startedAt or 0)
-            if share.restart and view.peerMap == map and not view.restarting and age < FRESH_WORLD_SECONDS then
+            local pressed = view.pressedLikeHost and os.time() - view.pressedLikeHost < 20
+            if share.restart and view.peerMap == map and not view.restarting and pressed then
+                -- Player 2's death screen got the host's button a moment ago and this game is loading by itself.
+                log(string.format("The host restarted %s; this game pressed the same death screen button %d s ago: no restart on top of it", shortMap(map), os.time() - view.pressedLikeHost))
+            elseif share.restart and view.peerMap == map and not view.restarting and age < FRESH_WORLD_SECONDS then
                 -- Both death screens were answered: this game is already fresh, a second restart would only
                 -- throw the player back once more. Match the host's fresh world again instead.
                 log(string.format("The host restarted %s; this game restarted it %d s ago too: matching again without a second restart", shortMap(map), age))
@@ -1594,7 +1866,10 @@ local function readPeerWorld()
     -- The host's alert: start each one here once (player 2's own enemies never raise one, they are puppets).
     if role ~= "Host" and mirrorMode and share.alert and hostAlert and sameMap then
         if view.alertSeen == nil then view.alertSeen = hostAlert.active and hostAlert.count - 1 or hostAlert.count end
-        if hostAlert.active and hostAlert.count > view.alertSeen then
+        -- Each new alert of the host counts, whether or not its IsAlertInProgress is set: in 1.7.x the game never
+        -- set it when CallAlertStarted ran, so no host alert ever reached player 2 (no such line in any log).
+        if hostAlert.count > view.alertSeen then
+            log(string.format("The host's alert %d (in progress there: %s): starting it here", hostAlert.count, hostAlert.active and "yes" or "no"))
             view.alertSeen = hostAlert.count
             startAlertHere(hostAlert.argument)
         end
@@ -1673,7 +1948,7 @@ local function readPeerWorld()
         local path = class ~= "" and classes[class]
         -- Which entries this side mirrors: the other squad (as a copy) always in mirror mode; on player 2 the
         -- host's enemies (mirror) or everyone (join). The host only shows player 2's squad.
-        local squad = mirror and kind == "P"
+        local squad = mirror and kind == "P" and not (role == "Host" and shared.on)
         local wanted = sameMap and (squad or (role ~= "Host" and (not mirror or kind == "E")))
         if wanted then
             stats.total = stats.total + 1
@@ -1682,11 +1957,16 @@ local function readPeerWorld()
             local entry = view.entries[key]
             if entry and not entry.actor:IsValid() then dropEntry(key, entry); entry = nil end
             if not entry then
-                local actor, localName, copy
+                local actor, localName, copy, follower
                 if not squad then
                     actor, localName = view.index[name], name
                     if actor and (not actor:IsValid() or view.bound[name] or view.copies[name]) then actor = nil end
                     if not actor and mirror then actor, localName = nearestFree(class, x, y) end
+                elseif shared.on and role ~= "Host" then
+                    -- Shared squad: our own fighter of the same class follows the host's one.
+                    actor, localName = nearestFree(class, x, y, math.huge)
+                    follower = actor ~= nil
+                    if follower then log("Own " .. tostring(localName) .. " now follows the host's " .. name) end
                 end
                 local tooMany = false
                 if squad and not actor then
@@ -1705,7 +1985,7 @@ local function readPeerWorld()
                     local own = not mirror and kind == "P"
                     pcall(function() own = own or (not copy and actor:IsPlayerControlled()) end)
                     entry = { actor = actor, localName = localName, copy = copy, own = own, squad = squad, kind = kind,
-                        engine = not copy and roleOf(actor) ~= ROLE_AUTHORITY, hold = {} }
+                        engine = not copy and roleOf(actor) ~= ROLE_AUTHORITY, hold = { keep = follower }, follower = follower }
                     view.entries[key] = entry
                     if localName then view.bound[localName] = key end
                     if view.hiddenByUs[localName] then view.hiddenByUs[localName] = nil; setHidden(actor, false) end
@@ -1747,7 +2027,7 @@ local function readPeerWorld()
     end
 
     -- Gone from the other side: copies are removed, matched local characters hidden.
-    if stats.total > 0 or not sameMap then
+    if stats.total > 0 or not sameMap or (role == "Host" and shared.on) then
         for key, entry in pairs(view.entries) do
             if not seen[key] then
                 if entry.copy then
@@ -1784,6 +2064,33 @@ local function readPeerWorld()
             coopMode, role == "Host" and "player 2" or "host", shortMap(view.peerMap), stats.total, stats.synced, stats.spawned, stats.squad,
             stats.engine, stats.missing, stats.dead, stats.hidden, view.held or 0))
     end
+end
+
+-- Shared squad, player 2: the slots of the selected fighters that the host handed over, and how many selected
+-- fighters follow host fighters that stay the host's. Selection is read from the game's own controller.
+function outbox.selected()
+    local slots, hostOnly, seen = {}, 0, {}
+    local controller = helpers.GetPlayerController()
+    local selection
+    pcall(function() selection = controller.SelectedPartisans end)
+    local count = 0
+    pcall(function() count = #selection end)
+    for index = 1, count do
+        local actor
+        pcall(function() actor = selection[index] end)
+        local name = actor and actor:IsValid() and fname(actor)
+        local key = name and view.bound[name]
+        local hostName = key and key:match("^peer:(.+)$")
+        local slot = hostName and shared.owners[hostName]
+        if slot and not seen[slot] then
+            seen[slot] = true
+            slots[#slots + 1] = slot
+        elseif hostName and not slot then
+            hostOnly = hostOnly + 1
+        end
+    end
+    table.sort(slots)
+    return slots, hostOnly
 end
 
 -- Movement: a copy walks to the target with its own controller (MoveToLocation), so it animates.
@@ -1876,7 +2183,8 @@ end
 -- commands, RestartLevel, the death screen's and the game instance's fields and functions.
 local watchRestart
 do
-    local restartWatch = { screens = {}, instanceLogged = false, lastScreen = nil, lines = 0 }
+    local restartWatch = { screens = {}, instanceLogged = false, lastScreen = nil, lines = 0, hooked = {}, events = {},
+        eventOrder = {}, lastWorld = nil }
     local function restartLine(message)
         if restartWatch.lines >= 300 then return end
         restartWatch.lines = restartWatch.lines + 1
@@ -1937,11 +2245,70 @@ do
         end
     end
 
+    -- Which save the game is about to load or has loaded: the game instance keeps the names (1.7.2 logs: the
+    -- death screen's "Last save" loads a save without LoadGameFromSlot or a visible OpenLevel).
+    local function saveState(when)
+        local instance = validObject(FindFirstOf("Partisans_GameInstance_C"))
+        if not instance then return end
+        local fields = plainFields(instance, {})
+        local parts = {}
+        for _, field in ipairs({ "LoadSaveMap", "CurrentSaveName", "CurrentAutoSaveName", "CurrentQuickSaveName",
+            "TemporarySaveName", "FirstLoad" }) do
+            if fields[field] ~= nil then parts[#parts + 1] = field .. "=" .. fields[field] end
+        end
+        restartLine("Save state (" .. when .. "): " .. table.concat(parts, ", "))
+    end
+
+    -- Every function of the death screen's Blueprint classes is hooked (nothing is read from its parameters, so
+    -- an unknown signature is safe): the log shows which event a button runs, and the host sends the button's
+    -- event to player 2, whose game runs the same event on its own death screen.
+    local function hookDeathScreen(screen)
+        local class = screen:GetClass()
+        local names, depth = {}, 0
+        while validObject(class) and depth < 6 do
+            local full = class:GetFullName()
+            local path = full:match("^%S+ (%S+)$")
+            if not path or full:find("/Script/", 1, true) then break end
+            if not restartWatch.hooked[path] then
+                restartWatch.hooked[path] = true
+                pcall(function()
+                    class:ForEachFunction(function(fn)
+                        local name = fn:GetFName():ToString()
+                        names[#names + 1] = name
+                        if name:find("^ExecuteUbergraph") or name == "Tick" or
+                            (name:find("__DelegateSignature$") and not name:find("^BndEvt__")) then return end
+                        pcall(RegisterHook, path .. ":" .. name, function()
+                            if not restartWatch.events[name] then
+                                restartWatch.events[name] = 0
+                                restartWatch.eventOrder[#restartWatch.eventOrder + 1] = name
+                                restartLine("Death screen event: " .. name)
+                            end
+                            restartWatch.events[name] = restartWatch.events[name] + 1
+                            if role == "Host" and name:find("^BndEvt__") then
+                                deathButton.count, deathButton.fn = deathButton.count + 1, name
+                                log("Death screen button: " .. name .. " (sent to player 2 as press " .. deathButton.count .. ")")
+                                saveState("button")
+                                pcall(writeWorld) -- now: the level may unload before the next regular write
+                            end
+                        end)
+                    end)
+                end)
+            end
+            local ok, super = pcall(function() return class:GetSuperStruct() end)
+            class, depth = ok and super or nil, depth + 1
+        end
+        if #names > 0 then restartLine("Death screen functions: " .. table.concat(names, ", "):sub(1, 1500)) end
+    end
+
     function watchRestart()
         if not restartWatch.instanceLogged then
             restartWatch.instanceLogged = true
             local instance = validObject(FindFirstOf("Partisans_GameInstance_C")) or validObject(FindFirstOf("GameInstance"))
             if instance then describeObject("Game instance " .. className(instance), instance, 200) end
+        end
+        if view.worldKey ~= restartWatch.lastWorld then
+            restartWatch.lastWorld = view.worldKey
+            saveState("world start")
         end
         local screen
         pcall(function() screen = validObject(FindFirstOf("Partisans_GameState_C").CurrentDeadScreen) end)
@@ -1953,10 +2320,269 @@ do
                 restartWatch.screens[class] = true
                 describeObject("Death screen " .. class, screen, 120)
             end
+            local ok, err = pcall(hookDeathScreen, screen)
+            if not ok then restartLine("Death screen hooks: " .. tostring(err)) end
+            saveState("death screen")
         elseif not key and restartWatch.lastScreen then
-            restartLine("Death screen closed")
+            local counts = {}
+            for _, name in ipairs(restartWatch.eventOrder) do counts[#counts + 1] = name .. " x" .. restartWatch.events[name] end
+            restartLine("Death screen closed" .. (#counts > 0 and (": events " .. table.concat(counts, ", ")) or ""))
+            restartWatch.events, restartWatch.eventOrder = {}, {}
         end
         restartWatch.lastScreen = key
+    end
+end
+
+-- ------------------------------------------------------------ sync check --
+-- What the two games should agree on, written by both sides to UE4SS.log at the same moments (every 20 s by the
+-- PC clock, and 3 s after an alert, a death or a handover), so that the two logs can be laid side by side:
+--   Sync check <n> (<why>) t=<unix time> <role> map=<map> world=<session>/<serial> squad=<own|shared> alert=<0|1> speed=<x>
+--   Sync fighters <n>: <id> <x> <y> <z> <alive> <health>; ...   id h.<name>: the host's fighter, g.<name>: player 2's
+--   Sync enemies <n>: <name in the host's game> <x> <y> <z> <alive>; ...
+--   Sync objects <n>: <name> <field>=<value>,...; ...           doors, quest keepers, save points, loot
+-- Positions are rounded to 10 units (10 cm). tools/compare-sync.mjs compares two such logs.
+-- Also here, written once: the game functions the next steps need (AddNewAction and its action types, abilities,
+-- pause, loot, doors, quests), where the fighters keep their health, and every change of the game speed.
+do
+    local syncFields = { DoorState = true, IsActive = true, IsCompleted = true, IsInsideFail = true, WasSave = true,
+        LootWasSpawned = true, IsOpened = true, IsOpen = true, IsEmpty = true, IsLooted = true, WasLooted = true }
+    local function round(value) return math.floor((value or 0) / 10 + 0.5) * 10 end
+    local function person(actor) return (className(actor):gsub("^BP_Partisan_", ""):gsub("_C$", "")) end
+
+    function checks.want(reason)
+        if not checks.wanted then checks.wanted, checks.wantedAt = reason, os.time() + 3 end
+    end
+
+    -- Health: the fighters keep it in a component (the scan shows one called Attributes), not in the character.
+    function checks.healthOf(actor)
+        local class = className(actor)
+        local probe = checks.health[class]
+        if probe == nil then
+            probe = false
+            for _, part in ipairs({ "Attributes", "AttributesComponent", "AttributeComponent", "HealthComponent" }) do
+                local component
+                pcall(function() component = actor[part] end)
+                if not probe and validObject(component) then
+                    local fields = plainFields(component, { only = function(name) return name:find("health", 1, true) ~= nil or name == "hp" end })
+                    local list = {}
+                    for field, value in pairs(fields) do list[#list + 1] = field .. "=" .. value end
+                    table.sort(list)
+                    log("Health of " .. class .. ": component " .. part .. " (" .. table.concat(list, ", ") .. ")")
+                    for _, name in ipairs({ "CurrentHealth", "Health", "HP", "CurrentHP" }) do
+                        if not probe and fields[name] then probe = { part = part, field = name } end
+                    end
+                end
+            end
+            if not probe then log("Health of " .. class .. ": no health field found") end
+            checks.health[class] = probe
+        end
+        if not probe then return -1 end
+        local value
+        pcall(function() value = actor[probe.part][probe.field] end)
+        return type(value) == "number" and math.floor(value + 0.5) or -1
+    end
+
+    local function fighters()
+        local list = {}
+        for _, actor in ipairs(FindAllOf("Character") or {}) do
+            local name = actor:IsValid() and fname(actor)
+            if name and isPartisan(actor) then
+                local key = view.bound[name]
+                local entry = key and view.entries[key]
+                local copy = copyNames[name] == true
+                local hostSide
+                if role == "Host" then hostSide = not copy else hostSide = copy or (entry ~= nil and entry.follower == true) end
+                local position = actor:K2_GetActorLocation()
+                local alive = lifeOf(actor, name)
+                list[#list + 1] = string.format("%s.%s %d %d %d %d %d", hostSide and "h" or "g", person(actor),
+                    round(position.X), round(position.Y), round(position.Z), alive, checks.healthOf(actor))
+            end
+        end
+        table.sort(list)
+        return list
+    end
+
+    local function enemies()
+        local list = {}
+        if role == "Host" then
+            for _, actor in ipairs(FindAllOf("Character") or {}) do
+                local name = actor:IsValid() and fname(actor)
+                if name and not copyNames[name] and isEnemy(actor) then
+                    local position = actor:K2_GetActorLocation()
+                    list[#list + 1] = string.format("%s %d %d %d %d", name, round(position.X), round(position.Y), round(position.Z), lifeOf(actor, name))
+                end
+                if #list >= 120 then break end
+            end
+        else
+            for key, entry in pairs(view.entries) do
+                if entry.kind == "E" and entry.actor:IsValid() then
+                    local position = entry.actor:K2_GetActorLocation()
+                    local dead = entry.killed or (entry.localName and deaths[entry.localName]) or fallen(entry.actor)
+                    list[#list + 1] = string.format("%s %d %d %d %d", key, round(position.X), round(position.Y), round(position.Z), dead and 0 or 1)
+                end
+                if #list >= 120 then break end
+            end
+        end
+        table.sort(list)
+        return list
+    end
+
+    local function objects()
+        local list = {}
+        if worldWatch.world ~= view.worldKey then return list end
+        for _, name in ipairs(worldWatch.order) do
+            local item = worldWatch.watched[name]
+            if item and not item.character and not item.gone then
+                local parts = {}
+                for field, value in pairs(item.state) do
+                    if syncFields[field:match("([^.]+)$")] then parts[#parts + 1] = field .. "=" .. value end
+                end
+                if #parts > 0 then
+                    table.sort(parts)
+                    list[#list + 1] = name .. " " .. table.concat(parts, ",")
+                end
+            end
+            if #list >= 200 then break end
+        end
+        table.sort(list)
+        return list
+    end
+
+    local function speed()
+        local value
+        pcall(function() value = gameplayStatics():GetGlobalTimeDilation(helpers.GetWorld()) end)
+        return type(value) == "number" and value or nil
+    end
+
+    function checks.run(reason)
+        checks.number = checks.number + 1
+        local n = checks.number
+        local state = gameState()
+        local alertOn = false
+        pcall(function() alertOn = state.IsAlertInProgress == true end)
+        local pace = speed()
+        log(string.format("Sync check %d (%s) t=%d %s map=%s world=%s/%d squad=%s alert=%d speed=%s", n, reason, os.time(), role,
+            shortMap(view.map), sessionId, worldSerial, shared.on and "shared" or "own", alertOn and 1 or 0, pace and string.format("%.2f", pace) or "?"))
+        log(string.format("Sync fighters %d: %s", n, table.concat(fighters(), "; ")))
+        log(string.format("Sync enemies %d: %s", n, table.concat(enemies(), "; ")))
+        log(string.format("Sync objects %d: %s", n, table.concat(objects(), "; ")))
+    end
+
+    -- One game function, as the engine describes it: parameter types, the names of an enum parameter's values,
+    -- the fields of a struct parameter. Read from the function's definition only, nothing is called.
+    local function enumText(enum)
+        local names = {}
+        pcall(function()
+            enum:ForEachName(function(name, value)
+                if #names < 40 then names[#names + 1] = (type(name) == "string" and name or name:ToString()) .. "=" .. tostring(value) end
+            end)
+        end)
+        return "{" .. table.concat(names, " ") .. "}"
+    end
+    local function structText(struct)
+        local fields = {}
+        pcall(function()
+            struct:ForEachProperty(function(property)
+                if #fields < 30 then
+                    fields[#fields + 1] = property:GetFName():ToString() .. ":" .. property:GetClass():GetFName():ToString()
+                end
+            end)
+        end)
+        return "{" .. table.concat(fields, " ") .. "}"
+    end
+    local function describeFunction(owner, fn, label)
+        local params = {}
+        pcall(function()
+            fn:ForEachProperty(function(property)
+                if #params >= 14 then return end
+                local name = property:GetFName():ToString()
+                local kind = property:GetClass():GetFName():ToString()
+                local extra = ""
+                pcall(function()
+                    if kind == "ByteProperty" or kind == "EnumProperty" then
+                        local enum = property:GetEnum()
+                        if validObject(enum) then extra = " " .. enum:GetFName():ToString() .. enumText(enum) end
+                    elseif kind == "StructProperty" then
+                        local struct = property:GetStruct()
+                        if validObject(struct) then extra = " " .. struct:GetFName():ToString() .. structText(struct) end
+                    elseif kind == "ObjectProperty" then
+                        local class = property:GetPropertyClass()
+                        if validObject(class) then extra = " " .. class:GetFName():ToString() end
+                    end
+                end)
+                params[#params + 1] = kind .. " " .. name .. extra
+            end)
+        end)
+        log(("Game API: " .. owner .. ":" .. label .. "(" .. table.concat(params, ", ") .. ")"):sub(1, 3000))
+    end
+    local apiWanted = {
+        { "BP_Partisan_C", { "AddNewAction", "ClearActionQueue", "UseAbility", "SetPause", "Death" } },
+        { "BP_PartisanController_C", { "SetPause", "SetPauseImpl", "TakeLoot", "SelectPartisans", "SelectTargetPoint", "CreateDeadScreenWidget" } },
+        { "Core_Character_C", { "Attack", "Fire", "SetUseInteractive" } },
+        { "Core_Gate_C", { "ForceOpenDoor", "Open", "GetDoorState" } },
+        { "BP_QuestKeeper_C", { "ForceFinishQuest", "CreateDeadScreen" } },
+        { "Partisans_GameState_C", { "CallAlertStarted", "AddSharedExperienceToAllPartisans", "CreateDeadScreenWidget" } },
+        { "BP_Interactive_LootActor_C", { "LootWasSpawned" } },
+    }
+    function checks.describeApi()
+        local found, missing = 0, {}
+        for _, wanted in ipairs(apiWanted) do
+            local object
+            pcall(function() object = FindFirstOf(wanted[1]) end)
+            local class
+            pcall(function() class = validObject(object) and object:GetClass() end)
+            for _, fnName in ipairs(wanted[2]) do
+                local fn, owner
+                local walk, depth = class, 0
+                while not fn and validObject(walk) and depth < 12 do
+                    pcall(function()
+                        local path = walk:GetFullName():match("^%S+ (%S+)$")
+                        local candidate = path and StaticFindObject(path .. ":" .. fnName)
+                        if validObject(candidate) then fn, owner = candidate, walk:GetFName():ToString() end
+                    end)
+                    local ok, super = pcall(function() return walk:GetSuperStruct() end)
+                    walk, depth = ok and super or nil, depth + 1
+                end
+                if fn then
+                    found = found + 1
+                    describeFunction(owner, fn, fnName)
+                else
+                    missing[#missing + 1] = wanted[1] .. ":" .. fnName
+                end
+            end
+        end
+        log(string.format("Game API: %d functions described, not found here: %s", found, #missing > 0 and table.concat(missing, ", ") or "none"))
+    end
+
+    -- Tactical pause: the game slows time down. Each change of the game speed is logged with the time.
+    local function watchSpeed()
+        local pace = speed()
+        if not pace then return end
+        local rounded = math.floor(pace * 100 + 0.5) / 100
+        if checks.speed and rounded ~= checks.speed then
+            log(string.format("Game speed %.2f -> %.2f at t=%d%s", checks.speed, rounded, os.time(), rounded < 0.5 and " (tactical pause?)" or ""))
+        end
+        checks.speed = rounded
+    end
+
+    function checks.tick()
+        local now = os.time()
+        if now == checks.lastSecond then return end
+        checks.lastSecond = now
+        pcall(watchSpeed)
+        if not checks.described and now - (view.startedAt or now) >= 15 then
+            checks.described = true
+            local ok, err = pcall(checks.describeApi)
+            if not ok then log("Game API description failed: " .. tostring(err)) end
+        end
+        local reason
+        if now % 20 == 0 then reason = "timer"
+        elseif checks.wanted and now >= checks.wantedAt then reason = checks.wanted end
+        if reason then
+            checks.wanted = nil
+            local ok, err = pcall(checks.run, reason)
+            if not ok then rare("synccheck", 60, "Sync check failed: " .. tostring(err)) end
+        end
     end
 end
 
@@ -2009,6 +2635,8 @@ local function worldLoop()
         ok, err = pcall(watchTargets)
         if not ok then rare("targets", 30, "Target watch: " .. tostring(err)) end
     end
+    ok, err = pcall(checks.tick)
+    if not ok then rare("checks", 60, "Sync check: " .. tostring(err)) end
     ok, err = pcall(smoothWorld)
     if not ok then log("World smooth: " .. tostring(err)) end
 end
@@ -2028,7 +2656,7 @@ local eventTexts = {
     left = peerWord .. " вышел из игры",
 }
 
-local function showEvent(text)
+function showEvent(text)
     events.text = text
     events.untilTick = events.tick + 60 -- about 9 seconds at 150 ms per tick
     log("Event: " .. text)
@@ -2072,17 +2700,21 @@ end
 local function hudLines()
     local mirror = coopMode == "mirror"
     local lines = { string.format("Кооператив · игроков: %d/2 · %s", online and 2 or 1,
-        mirror and "у каждого свой отряд" or "вход в игру хоста") }
+        mirror and (shared.on and "общий отряд хоста" or "у каждого свой отряд") or "вход в игру хоста") }
     if role == "Host" then
         local count = 0
         for _ in pairs(assignment.fighters) do count = count + 1 end
         lines[#lines + 1] = count > 0 and ("Другу передано бойцов: " .. count .. " · " .. hud.keys.handOver .. " добавить · " .. hud.keys.takeBack .. " забрать")
             or ("Выдели бойцов и нажми " .. hud.keys.handOver .. ", чтобы передать их другу")
     else
-        local state = read(paths.peerState)
-        local count = 0
-        if state then for _ in state:gmatch(" [1-6]:") do count = count + 1 end end
-        if count > 0 then
+        local state = hostState()
+        local count = state and state.count or 0
+        if count > 0 and shared.on then
+            lines[#lines + 1] = "Бойцы хоста у тебя: " .. count .. " · приказы получают выделенные из них"
+            lines[#lines + 1] = hud.keys.move .. " идти · " .. hud.keys.addToRoute .. " в маршрут · " .. hud.keys.stop .. " стоп · приказы идут через хоста"
+        elseif shared.on then
+            lines[#lines + 1] = "Отряд общий: твои бойцы повторяют бойцов хоста. Попроси хоста передать бойцов (F5)"
+        elseif count > 0 then
             local picked = {}
             for slot = 1, maxSlots do if chosen[slot] then picked[#picked + 1] = tostring(slot) end end
             lines[#lines + 1] = "Бойцы хоста у тебя: " .. count .. " · приказ получают: " .. (#picked == 0 and "все" or table.concat(picked, ", "))
@@ -2512,6 +3144,8 @@ bindControl(controls.scan, function() scan("manual") end)
 if role == "Host" then
     bindControl(controls.handOver, handOverSelected)
     bindControl(controls.takeBack, releaseFighters)
+    bindControl(controls.move, orderBook.hostOrder)
+    bindControl(controls.addToRoute, orderBook.hostOrder)
     LoopInGameThreadWithDelay(150, function()
         local ok, err = pcall(hostTick)
         if not ok then log(tostring(err)) end
@@ -2519,19 +3153,24 @@ if role == "Host" then
         if not ok then log(tostring(err)) end
     end)
     LoopInGameThreadWithDelay(50, worldLoop)
-    log("Loaded 1.7.2 (" .. coopMode .. "). F5 hands the selected fighters to player 2 (up to 6). F6 takes them back.")
+    log("Loaded 1.8.0 (" .. coopMode .. "). F5 hands the selected fighters to player 2 (up to 6). F6 takes them back.")
 elseif role == "Client" then
     bindControl(controls.move, function() moveToCursor(false) end)
     bindControl(controls.addToRoute, function() moveToCursor(true) end)
-    bindControl(controls.stop, function() if inMission() and hostState() then send("X:" .. slotText()) end end)
+    bindControl(controls.stop, function()
+        if not inMission() or not hostState() then return end
+        local slots = orderSlots()
+        if slots then send("X:" .. slots) end
+    end)
     for slot = 1, maxSlots do
         if controls.pick[slot] then bindControl({ controls.pick[slot] }, function() toggle(slot) end) end
     end
     bindControl(controls.pickAll, function() chosen = {}; log("Player 2 orders all handed-over fighters.") end)
     LoopInGameThreadWithDelay(150, function()
-        local count = 0
-        local state = read(paths.peerState)
-        if state then for _ in state:gmatch(" [1-6]:") do count = count + 1 end end
+        local flushed, failure = pcall(outbox.flush)
+        if not flushed then quiet("flush", "Order queue: " .. tostring(failure)) end
+        local state = hostState()
+        local count = state and state.count or 0
         if count ~= (hud.fighters or 0) then
             if count > (hud.fighters or 0) then showEvent("Хост передал тебе бойцов: " .. count)
             elseif count == 0 then showEvent("Хост забрал всех бойцов")
@@ -2542,7 +3181,7 @@ elseif role == "Client" then
         if not ok then log(tostring(err)) end
     end)
     LoopInGameThreadWithDelay(50, worldLoop)
-    log("Loaded 1.7.2 (" .. coopMode .. "). Right click sends fighters to the cursor, Shift+right click adds to the route, 1..6 pick fighters, 0 picks all, Delete stops.")
+    log("Loaded 1.8.0 (" .. coopMode .. "). Right click sends fighters to the cursor, Shift+right click adds to the route, 1..6 pick fighters, 0 picks all, Delete stops.")
 else
     error("Unknown second-fighter role")
 end
