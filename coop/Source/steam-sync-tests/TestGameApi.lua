@@ -86,10 +86,19 @@ local function submit(number, target, action)
     return receipt
 end
 local function reset() calls = {}; ticks = {}; callbacks = {}; files = {}; hooks = {} end
+-- 1.8.0's shared squad in mirror mode: off since 1.8.1 (share.squad), still there to switch on.
+local function startSquad(role)
+    local saved = script
+    script = script:gsub("squad       = false,", "squad       = true,")
+    assert(script ~= saved, "share.squad not found in the mod")
+    start(role, "mirror")
+    script = saved
+end
 local zorin, nikitin = actor, fighter("BP_Partisan_Nikitin_C")
 
--- Host: hand over two fighters, then order them.
-start("Host")
+-- Host: hand over two fighters, then order them. Since 1.8.1 F5 hands fighters over in the join mode only (in
+-- mirror mode each player leads their own squad, see the tests at the end).
+start("Host", "join")
 controller.SelectedPartisans = { zorin, nikitin }
 callbacks.F5()
 ticks[1]()
@@ -734,7 +743,7 @@ walkerZorin.ClearActionQueue = function() walkerZorin.goal = nil end
 walkerZorin.GetFullName = function() return "BP_Partisan_Zorin_C M1:PersistentLevel.BP_Partisan_Zorin_C_5" end
 characters = { walkerZorin }
 copies = {}
-start("Host", "mirror")
+startSquad("Host")
 controller.SelectedPartisans = { walkerZorin }
 callbacks.F5()
 assert(submit(1, 1, "M:1:2000:0:0") == "deadbeef 1 submitted")
@@ -770,7 +779,7 @@ local ownSanek = character("BP_Partisan_Sanek_C_8", 3, { "BP_Partisan_Sanek_C", 
 ownZorin.Controller.MoveToLocation = function(_, dest) ownZorin.walkTo = dest end
 characters = { ownZorin, ownSanek }
 copies = {}
-start("Client", "mirror")
+startSquad("Client")
 runWorld(6)
 assert(files["test/world.txt"]:find("P BP_Partisan_Zorin_C_7", 1, true), "own squad not sent before the handover")
 local sharedWorld = "M ?\nC BP_Partisan_Zorin_C /Game/Chars/BP_Partisan_Zorin.BP_Partisan_Zorin_C\nC BP_Partisan_Sanek_C /Game/Chars/BP_Partisan_Sanek.BP_Partisan_Sanek_C\n" ..
@@ -894,9 +903,97 @@ files["test/peer-world.txt"] = screenSide:format(3, 3, 6)
 runWorld(20)
 assert(#restarts == 1, "the host's restart not followed without a death screen here")
 FindFirstOf = findBeforeScreen
+-- 1.8.1, mirror mode: no handover. F5 and F6 stay the game's (F5 is its quick save), the host's world never says
+-- the squad is shared, and player 2 keeps its own squad even when an older host sends a shared squad.
+reset(); printed = {}
+local keptZorin = character("BP_Partisan_Zorin_C_11", 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" }, 0, 0)
+characters = { keptZorin }
+copies = {}
+controller.SelectedPartisans = { keptZorin }
+start("Host", "mirror")
+assert(callbacks.F5 == nil and callbacks.F6 == nil, "F5/F6 still hand fighters over in mirror mode")
+assert(logged("Loaded 1%.8%.1 %(mirror%)%. Each player leads their own squad"), "mirror load line")
+runWorld(12)
+assert(not files["test/world.txt"]:find("\nY shared", 1, true), files["test/world.txt"])
+ticks[1]()
+assert(hudText:find("у каждого свой отряд", 1, true) and not hudText:find("передать их другу", 1, true), hudText)
+reset(); printed = {}
+local guestZorin = character("BP_Partisan_Zorin_C_12", 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" }, 600, 100)
+characters = { guestZorin }
+copies = {}
+start("Client", "mirror")
+files["test/peer-world.txt"] = "M ?\nC BP_Partisan_Zorin_C /Game/Chars/BP_Partisan_Zorin.BP_Partisan_Zorin_C\nS 4100 1\n" ..
+    "P H_Zorin_1 100 100 0 0 1 -1 BP_Partisan_Zorin_C\nY shared 3\nO 1 H_Zorin_1"
+runWorld(30)
+assert(#copies == 1 and not guestZorin.stopped, "an older host's shared squad was followed")
+assert(files["test/world.txt"]:find("\nP BP_Partisan_Zorin_C_12 ", 1, true), "own squad not sent: " .. files["test/world.txt"])
+assert(not logged("own fighters now follow"), "shared squad started on player 2")
+
+-- 1.8.1: a fighter's pose goes with its position, and the copy in the other game takes it. In 1.8.0 player 2's
+-- Zorin hid behind a crate while its copy in the host's game stood upright on the other side and was spotted.
+reset(); printed = {}
+local hider = character("BP_Partisan_Zorin_C_13", 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" }, 0, 0,
+    { bIsCrouched = false, TypeState = 0, HideoutPointState = 0, PartisanActivityState = 1, IsBattle = false, bHidden = false })
+characters = { hider }
+copies = {}
+start("Client", "mirror")
+runWorld(12)
+assert(files["test/world.txt"]:find("\nT BP_Partisan_Zorin_C_13 0 0 0 1 0 0", 1, true), files["test/world.txt"])
+hider.bIsCrouched, hider.HideoutPointState = true, 2
+runWorld(12)
+assert(files["test/world.txt"]:find("\nT BP_Partisan_Zorin_C_13 1 0 2 1 0 0", 1, true), files["test/world.txt"])
+assert(logged("Own fighter BP_Partisan_Zorin_C_13 pose: crouched 0 %-> 1, HideoutPointState 0 %-> 2"), "own pose change not logged")
+-- The host's side: the copy crouches, takes the cover state and hides like the real fighter.
+reset(); printed = {}
+local poseSpawn = statics.BeginDeferredActorSpawnFromClass
+statics.BeginDeferredActorSpawnFromClass = function(_, _, _, transform)
+    local copy = character("BP_Partisan_Zorin_C_" .. (2147300000 - #copies), 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" },
+        transform.Translation.X, transform.Translation.Y,
+        { bIsCrouched = false, TypeState = 0, HideoutPointState = 0, PartisanActivityState = 1, IsBattle = false, bHidden = false })
+    copy.Crouch = function(self) self.bIsCrouched = true end
+    copy.UnCrouch = function(self) self.bIsCrouched = false end
+    copy.K2_DestroyActor = function() copy.destroyed = true end
+    copies[#copies + 1] = copy
+    characters[#characters + 1] = copy
+    return copy
+end
+characters = { character("BP_Partisan_Zorin_C_14", 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" }, 5000, 5000) }
+copies = {}
+start("Host", "mirror")
+local posed = "M ?\nC BP_Partisan_Zorin_C /Game/Chars/BP_Partisan_Zorin.BP_Partisan_Zorin_C\nS 4200 1\n" ..
+    "P Cl_Zorin %d 0 0 0 1 -1 BP_Partisan_Zorin_C\nT Cl_Zorin %s"
+files["test/peer-world.txt"] = posed:format(0, "0 0 0 1 0 0")
+runWorld(12)
+assert(#copies == 1, "the other player's fighter not shown")
+local hiderCopy = copies[1]
+files["test/peer-world.txt"] = posed:format(0, "1 0 2 1 0 0")
+runWorld(12)
+assert(hiderCopy.bIsCrouched == true and hiderCopy.HideoutPointState == 2, "the copy did not take the pose")
+assert(logged("of the other player's Cl_Zorin takes its pose: crouched 0 %-> 1, HideoutPointState 0 %-> 2 %(here: crouch, HideoutPointState 2%)"), "copy pose not logged")
+files["test/peer-world.txt"] = posed:format(0, "1 0 2 1 0 1")
+runWorld(12)
+assert(hiderCopy.hidden == true, "the copy not hidden with the real fighter")
+files["test/peer-world.txt"] = posed:format(0, "0 0 0 1 0 0")
+runWorld(12)
+assert(hiderCopy.bIsCrouched == false and hiderCopy.HideoutPointState == 0 and hiderCopy.hidden == false, "the copy kept the old pose")
+-- The copy's walk ends short of the real fighter (behind the crate): it slides the rest of the way.
+hiderCopy.Controller.MoveToLocation = function() hiderCopy.walkCalls = (hiderCopy.walkCalls or 0) + 1 end
+files["test/peer-world.txt"] = posed:format(300, "1 0 2 1 0 0")
+runWorld(10)
+assert((hiderCopy.walkCalls or 0) >= 1 and hiderCopy.position.X < 1, "the copy did not try to walk first")
+runWorld(40)
+assert(hiderCopy.position.X > 240, "the stuck copy stayed short: " .. hiderCopy.position.X)
+assert(logged("stopped 300 units short of the other game's position %(300,0%): sliding it there"), "stuck copy not logged")
+-- An enemy here that watches the copy: where the copy stands and how, next to the real fighter.
+local watcher = character("BP_Enemy_Kar_1", 3, { "BP_Enemy_Kar_C", "BP_Enemy_C" }, 900, 0)
+watcher.CurrentTarget = hiderCopy
+characters[#characters + 1] = watcher
+runWorld(70)
+assert(logged("Target: copy BP_Partisan_Zorin_C_2147300000 stands %d+ units from the other player's fighter; pose here 1 0 2 1 0 0, there 1 0 2 1 0 0"), "copy target detail not logged")
+statics.BeginDeferredActorSpawnFromClass = poseSpawn
 -- F9 is the game's quick load: the scan moved to F7 and F9 is left to the game.
 assert(callbacks.F7 and not callbacks.F9, "the scan still on F9")
 print = realPrint
 
 os.time, FindFirstOf, FindAllOf = realTime, findFirst, findAllBefore
-print("PASS Lua game API boundary: hand over several fighters, point and step orders, groups, stale and released assignments, client keys")
+print("PASS Lua game API boundary: hand over several fighters (join mode), point and step orders, groups, stale and released assignments, client keys, own squads in mirror mode, copy poses and stuck copies")

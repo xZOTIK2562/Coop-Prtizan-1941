@@ -1,6 +1,7 @@
--- Partisans 1941 co-op: the host hands fighters over to player 2, player 2 gives them orders.
--- The host's game stays authoritative: every order is executed on the host through the fighter's own
--- AddNewAction / ClearActionQueue, and the host sends the fighters' positions back to player 2.
+-- Partisans 1941 co-op. Mirror mode (default): each player runs the same mission with their own squad, the host's
+-- enemies drive player 2's, and each squad is shown in the other game as copies (see the world section).
+-- Join mode: the host hands fighters over to player 2, player 2 gives them orders; every order is executed on the
+-- host through the fighter's own AddNewAction / ClearActionQueue, and the host sends the positions back.
 local helpers = require("UEHelpers")
 local role = "__CONTROL_ROLE__"
 local mailbox = "__CONTROL_DIRECTORY__"
@@ -28,7 +29,7 @@ local showEvent -- the HUD's event line, set in the HUD section (used earlier by
 -- Controls. Change the keys here if they clash with something. Each entry: key name and optional
 -- modifiers ("SHIFT", "CONTROL", "ALT"). Key names: https://docs.ue4ss.com/lua-api/table-definitions/key.html
 local controls = {
-    -- host
+    -- host, join mode (in mirror mode only with share.squad below)
     handOver   = { "F5" },                         -- hand the selected fighters to player 2
     takeBack   = { "F6" },                         -- take back the selected fighters (nothing selected: all)
     -- player 2
@@ -41,7 +42,7 @@ local controls = {
     hud        = { "F8" },                         -- show or hide the co-op panel
     scan       = { "F7" },                         -- write the enemy/objective scan file
     -- Not F9: that is the game's quick load (1.7.2 used it, and pressing it reloaded the mission for both players).
-    -- F5 is also the game's quick save: handing fighters over saves the game as well, which does no harm.
+    -- F5 is also the game's quick save. In mirror mode it is left to the game (since 1.8.1, see share.squad).
     skipIntro  = { "SPACE", "RETURN", "ESCAPE", "LEFT_MOUSE_BUTTON" }, -- each of these skips the logos at start
 }
 
@@ -52,6 +53,10 @@ local share = {
     articy      = true,   -- Articy global variables (dialogue, quest and tutorial flags): kept equal, host first
     questLog    = true,   -- log the quest keepers' state changes (read only; to sync quests in the next step)
     restart     = true,   -- when the host restarts the mission, player 2's game restarts it too
+    stance      = true,   -- a copy of the other player's fighter crouches, takes cover and hides like the real one
+    -- F5 hands the host's selected fighters to player 2 (one shared squad, the host's). Off since 1.8.1: each player
+    -- leads their own squad, and F5 is only the game's quick save. The join mode always hands fighters over.
+    squad       = false,
 }
 
 -- "mirror" (each player runs the mission, see the world section) or "join"; Launch.ps1 fills it in.
@@ -62,6 +67,8 @@ if coopMode ~= "join" then coopMode = "mirror" end
 -- follow the host's (puppets), and player 2's orders for the handed-over fighters run in the host's game through
 -- AddNewAction. The host announces it in world.txt ("Y shared <assignment>", "O <slot> <fighter>").
 local shared = { on = false, owners = {}, generation = nil, logged = {} }
+-- F5/F6 hand fighters over in the join mode, and in mirror mode only with share.squad.
+function shared.handsOver() return coopMode == "join" or share.squad end
 -- Sync checks (see the sync check section): filled in there, asked for earlier (alert, death, handover).
 local checks = { number = 0, lastSecond = 0, wanted = nil, wantedAt = 0, described = false, health = {}, speed = nil }
 
@@ -736,6 +743,66 @@ local function setHidden(actor, hidden)
     pcall(function() actor:SetActorEnableCollision(not hidden) end)
 end
 
+-- Pose of a fighter, sent next to its position ("T <name> <values>") so that its copy in the other game shows the
+-- same thing to that game's enemies. In 1.8.0 player 2's Zorin hid behind a crate, while its copy in the host's
+-- game stood upright on the other side of the crate: the host's enemies spotted the copy, and the alert failed the
+-- mission for both. Values in this order: the engine's crouch, the game's TypeState and HideoutPointState (cover),
+-- PartisanActivityState and IsBattle (sent and logged only), hidden. "-" when the fighter has no such field.
+local pose = {
+    fields = { "bIsCrouched", "TypeState", "HideoutPointState", "PartisanActivityState", "IsBattle", "bHidden" },
+    labels = { "crouched", "TypeState", "HideoutPointState", "PartisanActivityState", "IsBattle", "hidden" },
+    failed = {},
+}
+function pose.of(actor)
+    local values = {}
+    for index, field in ipairs(pose.fields) do
+        local ok, value = pcall(function() return actor[field] end)
+        if ok and type(value) == "boolean" then values[index] = value and "1" or "0"
+        elseif ok and math.type(value) then values[index] = tostring(math.floor(value))
+        else values[index] = "-" end
+    end
+    return values
+end
+function pose.parse(text)
+    local values = {}
+    for value in text:gmatch("%S+") do values[#values + 1] = value end
+    return #values == #pose.fields and values or nil
+end
+-- "crouched 0 -> 1, HideoutPointState 0 -> 2"
+function pose.changes(before, after)
+    local list = {}
+    for index, label in ipairs(pose.labels) do
+        if before[index] ~= after[index] then list[#list + 1] = label .. " " .. before[index] .. " -> " .. after[index] end
+    end
+    return table.concat(list, ", ")
+end
+-- The copy takes the pose the other game sent: crouch through the engine, TypeState and HideoutPointState set as
+-- they are, hidden through the engine (collision stays, or the copy would fall through the floor). Returns what
+-- was done; nothing when the copy already has that pose.
+function pose.apply(entry, wanted)
+    local actor, done = entry.actor, {}
+    local have = pose.of(actor)
+    if wanted[1] ~= "-" and have[1] ~= "-" and wanted[1] ~= have[1] then
+        local ok = pcall(function() if wanted[1] == "1" then actor:Crouch(false) else actor:UnCrouch(false) end end)
+        done[#done + 1] = (wanted[1] == "1" and "crouch" or "stand up") .. (ok and "" or " (failed)")
+    end
+    for index = 2, 3 do
+        local field = pose.fields[index]
+        if wanted[index] ~= "-" and have[index] ~= "-" and wanted[index] ~= have[index] and not pose.failed[field] then
+            local ok, err = pcall(function() actor[field] = tonumber(wanted[index]) end)
+            if not ok then pose.failed[field] = true; log("Copies cannot take " .. field .. " from the other game: " .. tostring(err)) end
+            done[#done + 1] = field .. " " .. wanted[index] .. (ok and "" or " (failed)")
+        end
+    end
+    local hide = wanted[6] == "1"
+    if hide ~= (entry.poseHidden == true) then
+        pcall(function() actor:SetActorHiddenInGame(hide) end)
+        entry.poseHidden = hide or nil
+        done[#done + 1] = hide and "hidden" or "shown"
+    end
+    return done
+end
+
 -- Last resort when the game's own death did not happen: let the body fall, or hide it.
 local function dropBody(actor)
     stopLocalAi(actor)
@@ -1061,9 +1128,9 @@ local function whoseName(name)
     return source and (name .. " (copy of the other player's " .. source .. ")") or name
 end
 
-local TARGET_LOGS_PER_MAP = 200
 local function watchTargets()
-    if (view.targetLogs or 0) >= TARGET_LOGS_PER_MAP then return end
+    local limit = 200 -- Target lines per map
+    if (view.targetLogs or 0) >= limit then return end
     view.targets = view.targets or {}
     for name, actor in pairs(view.index) do
         if actor:IsValid() and isEnemy(actor) and not view.hiddenByUs[name] then
@@ -1081,7 +1148,22 @@ local function watchTargets()
                         return view.copySource[value] and ("=" .. whoseName(value)) or nil
                     end)
                     log("Target: " .. name .. " " .. marked)
-                    if view.targetLogs >= TARGET_LOGS_PER_MAP then log("Target log limit reached on this map") end
+                    -- An enemy here watches a copy of the other player's fighter: where the copy stands and how,
+                    -- next to where and how the real fighter is in the other game.
+                    for value in text:gmatch("=([%w_]+)") do
+                        local key = view.copySource[value] and view.bound[value]
+                        local entry = key and view.entries[key]
+                        if entry and entry.actor:IsValid() then
+                            local gap = "?"
+                            pcall(function()
+                                local here, there = entry.actor:K2_GetActorLocation(), entry.target
+                                gap = tostring(math.floor(math.sqrt((here.X - there.X) ^ 2 + (here.Y - there.Y) ^ 2) + 0.5))
+                            end)
+                            rare("copytarget:" .. value, 5, string.format("Target: copy %s stands %s units from the other player's fighter; pose here %s, there %s (%s)",
+                                value, gap, table.concat(pose.of(entry.actor), " "), entry.wantedPose or "?", table.concat(pose.labels, " ")))
+                        end
+                    end
+                    if view.targetLogs >= limit then log("Target log limit reached on this map") end
                 end
             end
         end
@@ -1639,6 +1721,22 @@ local function writeWorld()
                 lines[#lines + 1] = string.format("%s %s %d %d %d %d %d %d %s", kind, name,
                     math.floor(position.X + 0.5), math.floor(position.Y + 0.5), math.floor(position.Z + 0.5),
                     math.floor((rotation.Yaw or 0) + 0.5), alive, health, class)
+                if kind == "P" then
+                    -- Our fighter's pose, for its copy in the other game; each change is logged, so the log shows
+                    -- what hiding (crate, wall, bushes, a house) changes on a fighter.
+                    local values = pose.of(actor)
+                    lines[#lines + 1] = "T " .. name .. " " .. table.concat(values, " ")
+                    view.poses = view.poses or {}
+                    local before = view.poses[name]
+                    if before and (view.poseLogs or 0) < 300 then
+                        local changes = pose.changes(before, values)
+                        if changes ~= "" then
+                            view.poseLogs = (view.poseLogs or 0) + 1
+                            log("Own fighter " .. name .. " pose: " .. changes)
+                        end
+                    end
+                    view.poses[name] = values
+                end
             end
         end
         if #lines >= 450 then break end
@@ -1751,7 +1849,7 @@ local function readPeerWorld()
     text = unescape(text)
     view.tick = view.tick + 1
     if view.tick - view.indexedAt >= 8 then reindex(); sweepLeftoverCopies() end
-    local classes, entries, killed, hits, damages, articy = {}, {}, {}, {}, {}, {}
+    local classes, entries, killed, hits, damages, articy, poses = {}, {}, {}, {}, {}, {}, {}
     local peerSession, peerSerial, hostAlert, peerShared, hostButton
     local owners = {}
     view.peerMap = nil
@@ -1785,6 +1883,9 @@ local function readPeerWorld()
         elseif first == "B " then
             local count, fn = line:match("^B (%d+) ([%w_]+)")
             if count then hostButton = { count = tonumber(count), fn = fn } end
+        elseif first == "T " then
+            local name, values = line:match("^T (%S+) (.+)$")
+            if name then poses[name] = pose.parse(values) end
         else
             local entry = { line:match("^([PEN]) (%S+) (%-?%d+) (%-?%d+) (%-?%d+) (%-?%d+) ([01]) (%-?%d+) ?(%S*)") }
             if entry[1] then entries[#entries + 1] = entry end
@@ -1798,7 +1899,8 @@ local function readPeerWorld()
         view.peerSession, view.hostSerial = peerSession, nil
     end
     -- The host handed fighters over: from now on this game shows the host's squad with player 2's own fighters.
-    if role ~= "Host" and mirrorMode and sameMap and peerShared and not shared.on then
+    -- Off since 1.8.1 (share.squad): each player keeps their own squad, whatever an older host sends.
+    if role ~= "Host" and mirrorMode and share.squad and sameMap and peerShared and not shared.on then
         shared.on = true
         log("The host made the squad shared (handover " .. peerShared .. "): own fighters now follow the host's fighters")
         if showEvent then showEvent("Отряд общий: твои бойцы повторяют бойцов хоста, приказы переданным бойцам идут через хоста") end
@@ -2026,6 +2128,24 @@ local function readPeerWorld()
         end
     end
 
+    -- The other player's fighters crouch, take cover and hide here as they do there (see pose).
+    if mirror and share.stance and sameMap then
+        for name, wanted in pairs(poses) do
+            local entry = view.entries["peer:" .. name]
+            if entry and entry.copy and not entry.killed and entry.actor:IsValid() then
+                local done = pose.apply(entry, wanted)
+                local text = table.concat(wanted, " ")
+                if entry.wantedPose ~= text and (entry.wantedPose or #done > 0) and (view.copyPoseLogs or 0) < 300 then
+                    view.copyPoseLogs = (view.copyPoseLogs or 0) + 1
+                    local changes = entry.wantedPose and pose.changes(pose.parse(entry.wantedPose), wanted) or table.concat(wanted, " ")
+                    log(string.format("Copy %s of the other player's %s takes its pose: %s%s", tostring(entry.localName), name,
+                        changes, #done > 0 and (" (here: " .. table.concat(done, ", ") .. ")") or ""))
+                end
+                entry.wantedPose = text
+            end
+        end
+    end
+
     -- Gone from the other side: copies are removed, matched local characters hidden.
     if stats.total > 0 or not sameMap or (role == "Host" and shared.on) then
         for key, entry in pairs(view.entries) do
@@ -2095,7 +2215,12 @@ end
 
 -- Movement: a copy walks to the target with its own controller (MoveToLocation), so it animates.
 -- Far behind (teleports, loading, no navigation) it is placed directly; standing still it turns.
+-- A copy whose walk ends short of the target (1.8.0: the real fighter hid behind a crate, the copy's path ended
+-- on the other side of it, in the enemies' view) slides the rest of the way: the real fighter stands there, so the
+-- spot is free in this game too.
 local function smoothWorld()
+    view.smoothTicks = (view.smoothTicks or 0) + 1
+    local smoothTicks = view.smoothTicks
     for key, entry in pairs(view.entries) do
         local actor, target = entry.actor, entry.target
         if not actor:IsValid() then
@@ -2105,18 +2230,45 @@ local function smoothWorld()
             local dx, dy, dz = target.X - position.X, target.Y - position.Y, target.Z - position.Z
             local distance = dx * dx + dy * dy
             if distance > 1500 * 1500 then
+                entry.sliding, entry.stillFrom = nil, nil
                 pcall(function()
                     actor:K2_SetActorLocationAndRotation({ X = target.X, Y = target.Y, Z = target.Z + 20 },
                         { Pitch = 0, Yaw = target.Yaw, Roll = 0 }, false, {}, true)
                 end)
             elseif distance > 60 * 60 then
-                if not entry.moveSent then
+                -- The real fighter walked on (200 units from where the slide was aimed): walk after it again.
+                if entry.sliding and (target.X - entry.sliding.X) ^ 2 + (target.Y - entry.sliding.Y) ^ 2 > 200 * 200 then
+                    entry.sliding, entry.stillFrom, entry.moveSent = nil, nil, false
+                end
+                -- Stuck: the copy moved less than 15 units in a second (20 ticks of 50 ms) while it should walk.
+                if not entry.sliding and entry.walks then
+                    if not entry.stillFrom then
+                        entry.stillFrom, entry.stillTick = { X = position.X, Y = position.Y }, smoothTicks
+                    elseif smoothTicks - entry.stillTick >= 20 then
+                        local mx, my = position.X - entry.stillFrom.X, position.Y - entry.stillFrom.Y
+                        if mx * mx + my * my < 15 * 15 then
+                            entry.sliding = { X = target.X, Y = target.Y }
+                            pcall(function() actor.Controller:StopMovement() end)
+                            rare("stuck:" .. key, 10, string.format("Copy %s (%s) stopped %d units short of the other game's position (%d,%d): sliding it there",
+                                tostring(entry.localName), key, math.floor(math.sqrt(distance) + 0.5), math.floor(target.X + 0.5), math.floor(target.Y + 0.5)))
+                        end
+                        entry.stillFrom, entry.stillTick = { X = position.X, Y = position.Y }, smoothTicks
+                    end
+                end
+                if not entry.moveSent and not entry.sliding then
                     entry.moveSent = true
                     entry.walks = pcall(function()
                         actor.Controller:MoveToLocation({ X = target.X, Y = target.Y, Z = target.Z }, 30, false, true, true, false, nil, true)
                     end)
                 end
-                if not entry.walks then
+                if entry.sliding then
+                    -- Height from the target only for a real step (stairs, a floor): a crouched fighter stands lower.
+                    local z = math.abs(dz) > 120 and position.Z + dz * 0.35 or position.Z
+                    pcall(function()
+                        actor:K2_SetActorLocationAndRotation({ X = position.X + dx * 0.35, Y = position.Y + dy * 0.35, Z = z },
+                            { Pitch = 0, Yaw = target.Yaw, Roll = 0 }, false, {}, true)
+                    end)
+                elseif not entry.walks then
                     pcall(function()
                         actor:K2_SetActorLocationAndRotation(
                             { X = position.X + dx * 0.35, Y = position.Y + dy * 0.35, Z = position.Z + dz * 0.35 },
@@ -2124,6 +2276,7 @@ local function smoothWorld()
                     end)
                 end
             else
+                entry.sliding, entry.stillFrom = nil, nil
                 local rotation = actor:K2_GetActorRotation()
                 local turn = ((target.Yaw - (rotation.Yaw or 0)) + 180) % 360 - 180
                 if math.abs(turn) > 5 then
@@ -2701,12 +2854,12 @@ local function hudLines()
     local mirror = coopMode == "mirror"
     local lines = { string.format("Кооператив · игроков: %d/2 · %s", online and 2 or 1,
         mirror and (shared.on and "общий отряд хоста" or "у каждого свой отряд") or "вход в игру хоста") }
-    if role == "Host" then
+    if role == "Host" and shared.handsOver() then
         local count = 0
         for _ in pairs(assignment.fighters) do count = count + 1 end
         lines[#lines + 1] = count > 0 and ("Другу передано бойцов: " .. count .. " · " .. hud.keys.handOver .. " добавить · " .. hud.keys.takeBack .. " забрать")
             or ("Выдели бойцов и нажми " .. hud.keys.handOver .. ", чтобы передать их другу")
-    else
+    elseif role ~= "Host" then
         local state = hostState()
         local count = state and state.count or 0
         if count > 0 and shared.on then
@@ -3142,8 +3295,10 @@ end
 bindControl(controls.hud, function() hud.enabled = not hud.enabled end)
 bindControl(controls.scan, function() scan("manual") end)
 if role == "Host" then
-    bindControl(controls.handOver, handOverSelected)
-    bindControl(controls.takeBack, releaseFighters)
+    if shared.handsOver() then
+        bindControl(controls.handOver, handOverSelected)
+        bindControl(controls.takeBack, releaseFighters)
+    end
     bindControl(controls.move, orderBook.hostOrder)
     bindControl(controls.addToRoute, orderBook.hostOrder)
     LoopInGameThreadWithDelay(150, function()
@@ -3153,7 +3308,8 @@ if role == "Host" then
         if not ok then log(tostring(err)) end
     end)
     LoopInGameThreadWithDelay(50, worldLoop)
-    log("Loaded 1.8.0 (" .. coopMode .. "). F5 hands the selected fighters to player 2 (up to 6). F6 takes them back.")
+    log("Loaded 1.8.1 (" .. coopMode .. "). " .. (shared.handsOver() and "F5 hands the selected fighters to player 2 (up to 6). F6 takes them back."
+        or "Each player leads their own squad; F5 and F6 are left to the game (F5 is its quick save)."))
 elseif role == "Client" then
     bindControl(controls.move, function() moveToCursor(false) end)
     bindControl(controls.addToRoute, function() moveToCursor(true) end)
@@ -3181,7 +3337,8 @@ elseif role == "Client" then
         if not ok then log(tostring(err)) end
     end)
     LoopInGameThreadWithDelay(50, worldLoop)
-    log("Loaded 1.8.0 (" .. coopMode .. "). Right click sends fighters to the cursor, Shift+right click adds to the route, 1..6 pick fighters, 0 picks all, Delete stops.")
+    log("Loaded 1.8.1 (" .. coopMode .. "). " .. (shared.handsOver() and "Right click sends handed-over fighters to the cursor, Shift+right click adds to the route, 1..6 pick fighters, 0 picks all, Delete stops."
+        or "Each player leads their own squad with the game's own controls."))
 else
     error("Unknown second-fighter role")
 end
