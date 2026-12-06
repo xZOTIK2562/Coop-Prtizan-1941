@@ -143,10 +143,13 @@ const powershellPath = () => join(process.env.SystemRoot ?? "C:\\Windows", "Syst
 const psQuote = (value: string) => "'" + value.replace(/'/g, "''") + "'";
 
 /**
- * Runs PowerShell in its own visible console once this launcher has exited (Steam must no longer see the launcher
- * as the running game). Node's detached spawn on Windows gives the child no console at all, so go through
- * "cmd /c start", and keep the script in a temporary .ps1 file to avoid quoting trouble. Output goes to after-exit.log.
+ * Runs PowerShell once this launcher has exited (Steam must no longer see the launcher as the running game), with no
+ * window at all. A first PowerShell gets a console without a window (windowsHide) and only starts the real script
+ * hidden with Start-Process: that one is not part of the launcher's job, so it outlives the launcher. The script sits
+ * in a temporary .ps1 file to avoid quoting trouble; its output goes to after-exit.log, and an error is shown in a
+ * message box, the only window it may open.
  */
+let afterExitStarted: Promise<void> = Promise.resolve();
 function runAfterExit(title: string, body: string) {
   const script = join(app.getPath("temp"), `partisans-after-exit-${process.pid}-${Date.now()}.ps1`);
   const transcript = join(stateDir, "after-exit.log");
@@ -156,21 +159,31 @@ function runAfterExit(title: string, body: string) {
     `Write-Host 'Партизаны 1941: ждём закрытия лаунчера...'`,
     `Wait-Process -Id ${process.pid} -ErrorAction SilentlyContinue`,
     `Start-Sleep -Seconds 3`,
-    `$failed = $false`,
+    `$failed = $null`,
     `try {`,
     body,
-    `} catch { Write-Host $_.Exception.Message -ForegroundColor Red; $failed = $true }`,
+    `} catch { Write-Host $_.Exception.Message; $failed = $_.Exception.Message }`,
     `try { Stop-Transcript | Out-Null } catch { }`,
     `Remove-Item -LiteralPath ${psQuote(script)} -ErrorAction SilentlyContinue`,
-    `if ($failed) { Write-Host 'Нажми Enter, чтобы закрыть окно.'; [void](Read-Host) }`,
+    `if ($failed) {`,
+    `  Add-Type -AssemblyName System.Windows.Forms`,
+    `  [void][System.Windows.Forms.MessageBox]::Show($failed + "\`r\`n\`r\`nЖурнал: " + ${psQuote(transcript)}, ${psQuote(title)}, 'OK', 'Error')`,
+    `}`,
   ].join("\r\n");
   writeFileSync(script, "\uFEFF" + text, "utf8");
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(steam(app|game)id|partisans_test_app_id)$/i.test(key)));
-  const comspec = process.env.ComSpec || join(process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe");
-  const line = `/d /s /c "start "${title}" "${powershellPath()}" -NoProfile -ExecutionPolicy Bypass -File "${script}""`;
-  const child = spawn(comspec, [line], { detached: true, stdio: "ignore", env, windowsHide: true, windowsVerbatimArguments: true });
-  child.unref();
-  log(`After-exit script ${script} started (cmd PID ${child.pid}); output: ${transcript}`);
+  const inner = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", `"${script}"`]
+    .map(psQuote).join(",");
+  const outer = `Start-Process -FilePath ${psQuote(powershellPath())} -WindowStyle Hidden -ArgumentList ${inner}`;
+  const child = spawn(powershellPath(), ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", outer],
+    { stdio: "ignore", env, windowsHide: true });
+  // The first PowerShell belongs to this process's job and dies with it: exit only once it has started the script.
+  afterExitStarted = new Promise(resolve => {
+    const timer = setTimeout(resolve, 8000);
+    child.once("exit", code => { clearTimeout(timer); log(`After-exit starter exited with ${code}`); resolve(); });
+    child.once("error", failure => { clearTimeout(timer); log("After-exit starter failed: " + String(failure)); resolve(); });
+  });
+  log(`After-exit script ${script} started hidden (PID ${child.pid}); output: ${transcript}`);
 }
 
 /**
@@ -215,9 +228,11 @@ function handOffGame(lobby: SteamLobbyService, room: Room, language: "ru" | "en"
   handingOffGame = true;
   log(`Leaving Steam lobby and handing launch of ${gameId} over (code ${code}${peer ? `, ${room.owner ? "host" : "client"}, peer ${peer}` : ""}, script=${viaStartupScript()})`);
   setTimeout(() => {
-    try { lobby.close(); }
-    catch (failure) { log(String(failure)); }
-    finally { service = undefined; app.exit(code); }
+    void afterExitStarted.then(() => {
+      try { lobby.close(); }
+      catch (failure) { log(String(failure)); }
+      finally { service = undefined; app.exit(code); }
+    });
   }, delay);
 }
 
@@ -346,8 +361,10 @@ const commands: Record<string, (value: any) => unknown> = {
       log(`Update ${availableUpdate.version} downloaded to ${zip}; installing into ${installDir}`);
       runAfterExit("Partisans 1941 update", installScript(zip, installDir, stableExeName));
       setTimeout(() => {
-        try { if (service instanceof SteamLobbyService) service.close(); } catch (failure) { log(String(failure)); }
-        app.exit(0);
+        void afterExitStarted.then(() => {
+          try { if (service instanceof SteamLobbyService) service.close(); } catch (failure) { log(String(failure)); }
+          app.exit(0);
+        });
       }, 300);
       return `Версия ${availableUpdate.version} скачана. Лаунчер перезапустится.`;
     } catch (failure) {

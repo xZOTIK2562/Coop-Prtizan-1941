@@ -92,6 +92,50 @@ function Read-PartisansHandoff([string]$Path) {
     }
 }
 
+function Get-PartisansSteamExe {
+    $steam = (Get-ItemProperty 'HKCU:\Software\Valve\Steam' -ErrorAction SilentlyContinue).SteamPath
+    if (-not $steam) { $steam = Join-Path ${env:ProgramFiles(x86)} 'Steam' }
+    return (Join-Path $steam 'steam.exe')
+}
+
+function Find-PartisansGame {
+    $steam = Split-Path -Parent (Get-PartisansSteamExe)
+    $libraries = @($steam)
+    $libraryFile = Join-Path $steam 'steamapps\libraryfolders.vdf'
+    if (Test-Path -LiteralPath $libraryFile) {
+        $libraries += [regex]::Matches([IO.File]::ReadAllText($libraryFile), '"path"\s+"([^"]+)"') |
+            ForEach-Object { $_.Groups[1].Value.Replace('\\','\') }
+    }
+    return ($libraries | ForEach-Object { Join-Path $_ 'steamapps\common\Partisans 1941' } |
+        Where-Object { Test-Path -LiteralPath (Join-Path $_ 'Partisans\Binaries\Win64\Partisans-Win64-Shipping.exe') } |
+        Select-Object -First 1)
+}
+
+# Administrator rights are needed only to write the mod into a game folder the user cannot change (Program Files).
+# A library such as D:\SteamLibrary is writable: then nothing asks for rights.
+function Test-PartisansNeedsAdministrator {
+    $game = Find-PartisansGame
+    if (-not $game) { return $false }
+    $folder = Join-Path $game 'Partisans\Binaries\Win64\ue4ss\Mods'
+    if (-not (Test-Path -LiteralPath $folder -PathType Container)) { $folder = Join-Path $game 'Partisans\Binaries\Win64' }
+    $probe = Join-Path $folder ('.partisans-write-test-' + [guid]::NewGuid().ToString('N'))
+    try { [IO.File]::WriteAllText($probe, 'ok'); Remove-Item -LiteralPath $probe -Force; return $false }
+    catch { return $true }
+}
+
+# The logos and the disclaimer at start: any key or click skips them. The game reads this from its own Game.ini
+# in the profile folder (Saved\Config\WindowsNoEditor).
+function Set-PartisansIntroSkippable([string]$SavedConfig) {
+    $folder = (New-Item -ItemType Directory -Force -Path $SavedConfig).FullName
+    $file = Join-Path $folder 'Game.ini'
+    $section = '[/Script/MoviePlayer.MoviePlayerSettings]'
+    $text = if (Test-Path -LiteralPath $file -PathType Leaf) { [IO.File]::ReadAllText($file) } else { '' }
+    # Drop an earlier copy of the section, then add it at the end.
+    $text = [regex]::Replace($text, '(?ms)^\[/Script/MoviePlayer\.MoviePlayerSettings\]\r?\n.*?(?=^\[|\z)', '')
+    $text = $text.TrimEnd() + "`r`n`r`n$section`r`nbWaitForMoviesToComplete=False`r`nbMoviesAreSkippable=True`r`n"
+    [IO.File]::WriteAllText($file, $text.TrimStart(), [Text.UTF8Encoding]::new($false))
+}
+
 function Start-PartisansLauncher {
     $handoff = Read-PartisansHandoff $HandoffFile
     if ($handoff) {
@@ -114,20 +158,13 @@ function Start-PartisansLauncher {
         throw 'Close Partisans 1941 first.'
     }
 
-    $steam = (Get-ItemProperty 'HKCU:\Software\Valve\Steam' -ErrorAction SilentlyContinue).SteamPath
-    if (-not $steam) { $steam = Join-Path ${env:ProgramFiles(x86)} 'Steam' }
-    $steamExe = Join-Path $steam 'steam.exe'
+    $steamExe = Get-PartisansSteamExe
     if (-not (Test-Path -LiteralPath $steamExe -PathType Leaf)) { throw 'Steam executable not found.' }
-    $libraries = @($steam)
-    $libraryFile = Join-Path $steam 'steamapps\libraryfolders.vdf'
-    if (Test-Path -LiteralPath $libraryFile) {
-        $libraries += [regex]::Matches([IO.File]::ReadAllText($libraryFile), '"path"\s+"([^"]+)"') |
-            ForEach-Object { $_.Groups[1].Value.Replace('\\','\') }
+    $game = Find-PartisansGame
+    if (-not $game) {
+        if ($script:Unattended) { throw 'Папка игры Partisans 1941 не найдена в библиотеках Steam.' }
+        $game = (Read-Host 'Enter the Partisans 1941 game folder').Trim().Trim('"')
     }
-    $game = $libraries | ForEach-Object { Join-Path $_ 'steamapps\common\Partisans 1941' } |
-        Where-Object { Test-Path -LiteralPath (Join-Path $_ 'Partisans\Binaries\Win64\Partisans-Win64-Shipping.exe') } |
-        Select-Object -First 1
-    if (-not $game) { $game = (Read-Host 'Enter the Partisans 1941 game folder').Trim().Trim('"') }
     $win64 = Join-Path $game 'Partisans\Binaries\Win64'
     $mods = Join-Path $win64 'ue4ss\Mods'
     if (-not (Test-Path -LiteralPath (Join-Path $win64 'ue4ss\UE4SS.dll') -PathType Leaf) -or
@@ -172,6 +209,8 @@ function Start-PartisansLauncher {
     $role = if ($mode -eq '1') { 'Host' } else { 'Client' }
     $profileDir = (New-Item -ItemType Directory -Force -Path (Join-Path $state $role)).FullName
     $utf8 = [Text.UTF8Encoding]::new($false)
+    try { Set-PartisansIntroSkippable (Join-Path $profileDir 'Saved\Config\WindowsNoEditor') }
+    catch { Write-Host "Intro skip setting not written: $($_.Exception.Message)" }
     if ($SecondFighter) {
         $bridge = Join-Path $PSScriptRoot 'Bridge\PartisansSteamBridge.dll'
         $steamDll = Join-Path $game 'Engine\Binaries\ThirdParty\Steamworks\Steamv146\Win64\steam_api64.dll'
@@ -361,9 +400,12 @@ function Restart-PartisansLauncherAsAdmin {
         $arguments += " -Role $role -Peer $($handoff.Peer) -Language $($handoff.Language) -CoopMode $($handoff.CoopMode)"
     }
     $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $elevated = Start-Process -FilePath $windowsPowerShell -ArgumentList $arguments -Verb RunAs -Wait -PassThru
+    $elevated = Start-Process -FilePath $windowsPowerShell -ArgumentList ('-WindowStyle Hidden -NonInteractive ' + $arguments) -Verb RunAs -WindowStyle Hidden -Wait -PassThru
     return $elevated.ExitCode
 }
+
+# Started by the launcher (a handoff file) or as its elevated copy (-Role): no console, no questions.
+$script:Unattended = [bool]($HandoffFile -or $Role)
 
 if ($MyInvocation.InvocationName -ne '.') {
     # Keep a copy of everything this window prints, for bug reports: LauncherData\Launch-user.log / Launch-admin.log
@@ -376,7 +418,7 @@ if ($MyInvocation.InvocationName -ne '.') {
     Get-ChildItem -LiteralPath $PSScriptRoot -Recurse -File -ErrorAction SilentlyContinue |
         Unblock-File -ErrorAction SilentlyContinue
     try {
-        if ($SecondFighter -and -not (Test-PartisansAdministrator)) {
+        if ($SecondFighter -and -not (Test-PartisansAdministrator) -and (Test-PartisansNeedsAdministrator)) {
             Write-Host 'Запрашиваем права администратора для установки мода...'
             $code = Restart-PartisansLauncherAsAdmin
             if ($code) {
@@ -393,7 +435,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         Start-PartisansLauncher
     } catch {
         Write-Host $_.Exception.Message -ForegroundColor Red
-        if (Test-PartisansAdministrator) { Write-Host 'Нажми Enter, чтобы закрыть окно.'; [void](Read-Host) }
+        if ((Test-PartisansAdministrator) -and -not $script:Unattended) { Write-Host 'Нажми Enter, чтобы закрыть окно.'; [void](Read-Host) }
         exit 1
     }
 }

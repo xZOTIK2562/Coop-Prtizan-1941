@@ -39,6 +39,7 @@ local controls = {
     -- both
     hud        = { "F8" },                         -- show or hide the co-op panel
     scan       = { "F9" },                         -- write the enemy/objective scan file
+    skipIntro  = { "SPACE", "RETURN", "ESCAPE", "LEFT_MOUSE_BUTTON" }, -- each of these skips the logos at start
 }
 
 -- What the two games share in mirror mode besides positions and deaths. Set a line to false if it causes trouble.
@@ -1101,7 +1102,8 @@ end
 local questWatch = { world = nil, keepers = {}, logged = 0, list = nil }
 local plainKinds = { BoolProperty = true, IntProperty = true, Int64Property = true, FloatProperty = true,
     ByteProperty = true, EnumProperty = true, NameProperty = true, StrProperty = true, TextProperty = true }
-local function plainFields(object)
+local function plainFields(object, options)
+    options = options or {}
     local fields, count = {}, 0
     local ok, class = pcall(function() return object:GetClass() end)
     while ok and class and class:IsValid() and count < 200 do
@@ -1112,8 +1114,15 @@ local function plainFields(object)
             class:ForEachProperty(function(property)
                 local kind
                 pcall(function() kind = property:GetClass():GetFName():ToString() end)
-                if not plainKinds[kind] then return end
+                local array = options.arrays and kind == "ArrayProperty"
+                if not plainKinds[kind] and not array then return end
                 local name = property:GetFName():ToString()
+                if options.only and not options.only(name:lower()) then return end
+                if array then
+                    local got, size = pcall(function() return object[name]:GetArrayNum() end)
+                    if got and fields[name .. "#"] == nil then fields[name .. "#"] = tostring(size); count = count + 1 end
+                    return
+                end
                 local got, value = pcall(function() return object[name] end)
                 if not got or value == nil then return end
                 if type(value) == "userdata" or type(value) == "table" then -- FName, FString, FText
@@ -1182,6 +1191,161 @@ local function watchQuests()
     if list ~= questWatch.list then
         if questWatch.list or #names > 0 then questLine("Quest keepers here: " .. #names .. " (" .. list:sub(1, 1500) .. ")") end
         questWatch.list = list
+    end
+end
+
+local functionLines -- set in the scan section, used by the world reconnaissance
+
+-- -------------------------------------------------------- world objects --
+-- Reconnaissance for the next step (doors, looting, picked-up weapons, mission triggers): which interactive objects
+-- a mission has, their fields and functions, and which fields change while playing. Read only, like the quest log.
+-- Objects placed in the level keep the same name in both games, so the next version can match them by name.
+local worldWatch = { world = nil, watched = {}, order = {}, cursor = 0, logged = 0, scans = 0, nextScan = 0,
+    classes = {}, ticks = 0 }
+local worldWords = { "door", "gate", "hatch", "loot", "chest", "crate", "box", "stash", "cache", "container", "pickup",
+    "item", "weapon", "ammo", "medkit", "bandage", "trigger", "interact", "usable", "lever", "switch", "checkpoint",
+    "save", "zone", "quest", "objective", "corpse", "body", "barrel", "cart", "hint" }
+local worldSkip = { "volume", "light", "camera", "audio", "sound", "decal", "foliage", "landscape", "nav", "spline",
+    "reflection", "fog", "sky", "postprocess", "playerstart", "hud", "controller", "gamestate", "gamemode", "widget" }
+local partWords = { "inventory", "loot", "item", "container", "interact", "door", "ammo", "weapon", "pickup" }
+local function hasWord(text, words)
+    for _, word in ipairs(words) do if text:find(word, 1, true) then return true end end
+    return false
+end
+local function lootField(name) return hasWord(name, { "loot", "inventory", "item", "weapon", "ammo", "search", "empty" }) end
+
+local function worldLine(message)
+    if worldWatch.logged >= 600 then return end
+    worldWatch.logged = worldWatch.logged + 1
+    log(message)
+    if worldWatch.logged == 600 then log("World log: 600 lines in this mission, the rest is not logged") end
+end
+
+local function actorPlace(actor)
+    local place = "?"
+    pcall(function()
+        local at = actor:K2_GetActorLocation()
+        place = string.format("%d,%d,%d", math.floor(at.X), math.floor(at.Y), math.floor(at.Z))
+    end)
+    return place
+end
+
+-- Parts of an object that hold its state: inventory, loot or interaction components.
+local componentClass
+local function stateParts(actor)
+    local parts = {}
+    componentClass = componentClass or StaticFindObject("/Script/Engine.ActorComponent")
+    pcall(function()
+        actor:K2_GetComponentsByClass(componentClass):ForEach(function(_, element)
+            local part = element:get()
+            if part and part:IsValid() then
+                local kind = (part:GetClass():GetFName():ToString()):lower()
+                if hasWord(kind, partWords) then parts[#parts + 1] = part end
+            end
+        end)
+    end)
+    return parts
+end
+
+local function readState(item)
+    local state = plainFields(item.actor, { arrays = true, only = item.character and lootField or nil })
+    for _, part in ipairs(item.parts) do
+        if part:IsValid() then
+            local partName = fname(part) or "part"
+            for field, value in pairs(plainFields(part, { arrays = true })) do state[partName .. "." .. field] = value end
+        end
+    end
+    return state
+end
+
+local function describeClass(item, className)
+    if worldWatch.classes[className] then return end
+    worldWatch.classes[className] = true
+    local fields = {}
+    for field, value in pairs(item.state) do fields[#fields + 1] = field .. "=" .. value end
+    table.sort(fields)
+    local functions = {}
+    for _, line in ipairs(functionLines(item.actor, 40)) do functions[#functions + 1] = (line:gsub("^%s*fn ", "")) end
+    local parts = {}
+    for _, part in ipairs(item.parts) do parts[#parts + 1] = (part:GetClass():GetFName():ToString()) end
+    worldLine("World class " .. className .. " (e.g. " .. item.name .. " at " .. actorPlace(item.actor) .. "): fields "
+        .. table.concat(fields, ", "):sub(1, 1200) .. " | parts " .. table.concat(parts, ", ") .. " | functions "
+        .. table.concat(functions, ", "):sub(1, 1200))
+end
+
+local function scanWorldObjects(reason)
+    worldWatch.scans = worldWatch.scans + 1
+    local found, counts, added = 0, {}, 0
+    for _, actor in ipairs(FindAllOf("Actor") or {}) do
+        local ok, className = pcall(function() return actor:GetClass():GetFName():ToString() end)
+        if ok and className then
+            local lower = className:lower()
+            local character = lower:find("enemy", 1, true) ~= nil
+            if (character or hasWord(lower, worldWords)) and not hasWord(lower, worldSkip) then
+                local name = fname(actor)
+                if name and actor:IsValid() then
+                    found = found + 1
+                    counts[className] = (counts[className] or 0) + 1
+                    local item = worldWatch.watched[name]
+                    if not item or not item.actor:IsValid() then
+                        item = { name = name, actor = actor, class = className, character = character, parts = stateParts(actor) }
+                        item.state = readState(item)
+                        if worldWatch.scans > 1 and not character then
+                            worldLine("World object new: " .. name .. " (" .. className .. ") at " .. actorPlace(actor))
+                        end
+                        worldWatch.watched[name] = item
+                        worldWatch.order[#worldWatch.order + 1] = name
+                        added = added + 1
+                        if not character then describeClass(item, className) end
+                    end
+                end
+            end
+        end
+    end
+    local list = {}
+    for className, count in pairs(counts) do list[#list + 1] = className .. "x" .. count end
+    table.sort(list)
+    worldLine(string.format("World objects (%s): %d watched, %d new: %s", reason, found, added, table.concat(list, ", "):sub(1, 1500)))
+end
+
+local function watchWorldObjects()
+    if not share.questLog or not inMissionWorld() then return end
+    if worldWatch.world ~= view.worldKey then
+        worldWatch.world, worldWatch.watched, worldWatch.order, worldWatch.cursor = view.worldKey, {}, {}, 0
+        worldWatch.logged, worldWatch.scans, worldWatch.classes, worldWatch.ticks = 0, 0, {}, 0
+        worldWatch.nextScan = 40 -- about 8 s after the mission appears: let it spawn its objects first
+    end
+    worldWatch.ticks = worldWatch.ticks + 1
+    if worldWatch.ticks >= worldWatch.nextScan then
+        scanWorldObjects(worldWatch.scans == 0 and "mission start" or "rescan")
+        worldWatch.nextScan = worldWatch.ticks + (worldWatch.scans < 3 and 300 or 1200) -- 1 min, then every 4 min
+        return
+    end
+    -- A few objects per call: their fields are read and every change is logged.
+    local count = #worldWatch.order
+    for _ = 1, math.min(12, count) do
+        worldWatch.cursor = worldWatch.cursor % count + 1
+        local name = worldWatch.order[worldWatch.cursor]
+        local item = worldWatch.watched[name]
+        if item and not item.gone then
+            if not item.actor:IsValid() then
+                item.gone = true
+                if not item.character then worldLine("World object gone: " .. name .. " (" .. item.class .. ")") end
+            else
+                local state = readState(item)
+                local changes = {}
+                for field, value in pairs(state) do
+                    if item.state[field] ~= nil and item.state[field] ~= value then
+                        changes[#changes + 1] = field .. " " .. item.state[field] .. " -> " .. value
+                    end
+                end
+                item.state = state
+                table.sort(changes)
+                if #changes > 0 then
+                    worldLine("World state: " .. name .. " at " .. actorPlace(item.actor) .. ": " .. table.concat(changes, ", "):sub(1, 1200))
+                end
+            end
+        end
     end
 end
 
@@ -1565,8 +1729,58 @@ local function smoothWorld()
     end
 end
 
+-- -------------------------------------------------------------- intro --
+-- The logos and the disclaimer at start. Launch.ps1 makes the game's startup movies skippable in Game.ini; a movie
+-- the game plays with a media player is skipped here by any key of controls.skipIntro. The first ten minutes also
+-- log what the media players play, to see how the game shows its intro.
+local intro = { seen = {}, started = os.time(), skipped = {} }
+local function mediaPlayers()
+    local list = {}
+    pcall(function() list = FindAllOf("MediaPlayer") or {} end)
+    return list
+end
+local function playingUrl(player)
+    local url
+    pcall(function() if player:IsValid() and player:IsPlaying() then url = player:GetUrl():ToString() end end)
+    return url
+end
+local function isIntro(url) return url:find("Tech_", 1, true) ~= nil or url:find("TechIntro", 1, true) ~= nil end
+local function skipIntro()
+    for _, player in ipairs(mediaPlayers()) do
+        local url = playingUrl(player)
+        if url and isIntro(url) then
+            local ok, err = pcall(function() player:Seek(player:GetDuration()) end)
+            if not ok then ok, err = pcall(function() player:Close() end) end
+            local short = url:match("([^/\\]+)$") or url
+            if not intro.skipped[short] then
+                intro.skipped[short] = true
+                log("Intro skipped: " .. short .. (ok and "" or (" (" .. tostring(err) .. ")")))
+            end
+        end
+    end
+end
+local function watchMedia()
+    if os.time() - intro.started > 600 then return true end -- stop looking after ten minutes
+    for _, player in ipairs(mediaPlayers()) do
+        local url = playingUrl(player)
+        if url and not intro.seen[url] then
+            intro.seen[url] = true
+            log("Media playing: " .. url)
+        end
+    end
+    return false
+end
+
 local worldLoopTicks = 0
 local function worldLoop()
+    -- Before the mission check: the logos play before the main menu.
+    if not intro.done then
+        intro.ticks = (intro.ticks or 0) + 1
+        if intro.ticks % 20 == 9 then
+            local watched, stop = pcall(watchMedia)
+            intro.done = not watched or stop == true
+        end
+    end
     if not inMissionWorld() then return end
     worldLoopTicks = worldLoopTicks + 1
     local ok, err
@@ -1589,6 +1803,10 @@ local function worldLoop()
     if worldLoopTicks % 40 == 17 then
         ok, err = pcall(watchQuests)
         if not ok then rare("quests", 60, "Quest watch: " .. tostring(err)) end
+    end
+    if worldLoopTicks % 4 == 1 then
+        ok, err = pcall(watchWorldObjects)
+        if not ok then rare("worldwatch", 60, "World watch: " .. tostring(err)) end
     end
     if worldLoopTicks % 10 == 7 then
         ok, err = pcall(holdPuppets)
@@ -1884,7 +2102,7 @@ end
 local functionWords = { "interact", "dialog", "talk", "quest", "task", "objective", "use", "pickup", "loot",
     "die", "death", "dead", "kill", "damage", "alert", "detect", "door", "open",
     "target", "attack", "shoot", "fire", "aim", "team", "percept", "sense", "squad", "select", "partisan", "enemy" }
-local function functionLines(object, limit)
+function functionLines(object, limit)
     local lines = {}
     local ok, class = pcall(function() return object:GetClass() end)
     while ok and class and class:IsValid() and #lines < limit do
@@ -2093,6 +2311,9 @@ if not probeOk then
     showEvent("Мод не может открыть папку моста. Переименуй папку Coop латиницей и запусти заново.")
     events.untilTick = math.huge
 end
+for _, name in ipairs(controls.skipIntro or {}) do
+    bindControl({ name }, function() if os.time() - intro.started < 600 then skipIntro() end end)
+end
 bindControl(controls.hud, function() hud.enabled = not hud.enabled end)
 bindControl(controls.scan, function() scan("manual") end)
 if role == "Host" then
@@ -2105,7 +2326,7 @@ if role == "Host" then
         if not ok then log(tostring(err)) end
     end)
     LoopInGameThreadWithDelay(50, worldLoop)
-    log("Loaded 1.6.1 (" .. coopMode .. "). F5 hands the selected fighters to player 2 (up to 6). F6 takes them back.")
+    log("Loaded 1.7.0 (" .. coopMode .. "). F5 hands the selected fighters to player 2 (up to 6). F6 takes them back.")
 elseif role == "Client" then
     bindControl(controls.move, function() moveToCursor(false) end)
     bindControl(controls.addToRoute, function() moveToCursor(true) end)
@@ -2128,7 +2349,7 @@ elseif role == "Client" then
         if not ok then log(tostring(err)) end
     end)
     LoopInGameThreadWithDelay(50, worldLoop)
-    log("Loaded 1.6.1 (" .. coopMode .. "). Right click sends fighters to the cursor, Shift+right click adds to the route, 1..6 pick fighters, 0 picks all, Delete stops.")
+    log("Loaded 1.7.0 (" .. coopMode .. "). Right click sends fighters to the cursor, Shift+right click adds to the route, 1..6 pick fighters, 0 picks all, Delete stops.")
 else
     error("Unknown second-fighter role")
 end

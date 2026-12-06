@@ -30,7 +30,7 @@ package.preload.UEHelpers = function()
     return { GetWorld = function() return world end, GetPlayerController = function() return controller end,
         GetGameplayStatics = function() return statics end }
 end
-Key = { H="H", F5="F5", F8="F8", F9="F9", DEL="DEL", F3="F3", F6="F6", F7="F7", I="I", J="J", K="K", L="L", X="X", M="M", RIGHT_MOUSE_BUTTON="RMB",
+Key = { SPACE="SPACE", RETURN="RETURN", ESCAPE="ESCAPE", LEFT_MOUSE_BUTTON="LMB", H="H", F5="F5", F8="F8", F9="F9", DEL="DEL", F3="F3", F6="F6", F7="F7", I="I", J="J", K="K", L="L", X="X", M="M", RIGHT_MOUSE_BUTTON="RMB",
     ZERO="0", ONE="1", TWO="2", THREE="3", FOUR="4", FIVE="5", SIX="6" }
 ModifierKey = { CONTROL="Control", SHIFT="Shift", ALT="Alt" }
 RegisterKeyBind = function(key, modifiers, cb)
@@ -492,6 +492,52 @@ assert(questText:find("Quest keepers here: 1 (Keeper_Q)", 1, true), questText)
 assert(not structRead, "a struct field of a quest keeper was read")
 for path in pairs(hooks) do assert(not path:find("Quest", 1, true), "a quest function was hooked: " .. path) end
 myState.QuestKeepers = nil
+-- World objects are read, not hooked: a door's fields and functions are logged once, then each change and its removal.
+local doorClass = { IsValid = function() return true end, GetFName = function() return fakeName("BP_Barrack_Door_A_C") end,
+    GetFullName = function() return "BlueprintGeneratedClass /Game/D.BP_Barrack_Door_A_C" end,
+    GetSuperStruct = function() return nativeKeeperClass end,
+    ForEachProperty = function(_, cb) cb(plainProperty("IsOpen", "BoolProperty")); cb(plainProperty("Items", "ArrayProperty")) end,
+    ForEachFunction = function(_, cb) cb({ GetFName = function() return fakeName("OpenDoor") end }) end }
+local doorValid = true
+local door = { IsValid = function() return doorValid end, GetFName = function() return fakeName("BP_Barrack_Door_A_C_1") end,
+    GetClass = function() return doorClass end, IsOpen = false, Items = { GetArrayNum = function() return 2 end },
+    K2_GetActorLocation = function() return { X = 10, Y = 20, Z = 30 } end,
+    K2_GetComponentsByClass = function() return { ForEach = function() end } end }
+local findAllWorld = FindAllOf
+FindAllOf = function(name) if name == "Actor" then return { door } end return findAllWorld(name) end
+local worldLogged = {}
+print = function(text) worldLogged[#worldLogged + 1] = text end
+world.GetAddress = function() return 11 end -- a fresh mission: its objects are scanned about 8 s in
+runWorld(200)
+door.IsOpen = true
+runWorld(20)
+doorValid = false
+runWorld(20)
+print = realPrint
+FindAllOf = findAllWorld
+world.GetAddress = function() return 7 end
+local worldText = table.concat(worldLogged, "\n")
+assert(worldText:find("World class BP_Barrack_Door_A_C (e.g. BP_Barrack_Door_A_C_1 at 10,20,30): fields IsOpen=false, Items#=2", 1, true), worldText)
+assert(worldText:find("functions BP_Barrack_Door_A_C:OpenDoor", 1, true), worldText)
+assert(worldText:find("World objects (mission start): 1 watched, 1 new: BP_Barrack_Door_A_Cx1", 1, true), worldText)
+assert(worldText:find("World state: BP_Barrack_Door_A_C_1 at 10,20,30: IsOpen false -> true", 1, true), worldText)
+assert(worldText:find("World object gone: BP_Barrack_Door_A_C_1 (BP_Barrack_Door_A_C)", 1, true), worldText)
+-- The logos at start: a key press seeks the playing intro movie to its end; other movies are left alone.
+local seeks = {}
+local function moviePlayer(url)
+    return { IsValid = function() return true end, IsPlaying = function() return true end,
+        GetUrl = function() return { ToString = function() return url end } end,
+        GetDuration = function() return { Ticks = 900 } end,
+        Seek = function(_, at) seeks[#seeks + 1] = url .. "@" .. at.Ticks end }
+end
+local findAllMedia = FindAllOf
+FindAllOf = function(name)
+    if name == "MediaPlayer" then return { moviePlayer("./Movies/Tech_Daedalic_Intro_14thSeason_Publishing.mp4"), moviePlayer("./Movies/Intro/Part1_AirPlanes.mp4") } end
+    return findAllMedia(name)
+end
+callbacks.SPACE()
+FindAllOf = findAllMedia
+assert(#seeks == 1 and seeks[1] == "./Movies/Tech_Daedalic_Intro_14thSeason_Publishing.mp4@900", table.concat(seeks, ";"))
 
 -- Host side: its enemies' damage and alert go out, player 2's hits land on the real enemy.
 reset()
