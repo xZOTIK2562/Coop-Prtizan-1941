@@ -4,6 +4,8 @@
 
 Это неофициальный фанатский проект. Он не связан с Alter Games и Daedalic Entertainment. Файлов игры здесь нет: каждому игроку нужна своя копия игры в Steam.
 
+Что уже сделано и что будет дальше, смотрите в [ROADMAP.md](ROADMAP.md).
+
 ## Скачать
 
 Последняя версия всегда лежит на странице [Releases](https://github.com/xZOTIK2562/Coop-Prtizan-1941/releases/latest). Скачайте архив `Partisans-1941-Coop-X.Y.Z.zip`. Файлы `latest.json` и исходники скачивать не нужно.
