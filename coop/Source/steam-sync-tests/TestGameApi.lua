@@ -452,6 +452,8 @@ assert(scanText:find("SearchTeamMap [MapProperty] = 1 {TeamA=3}", 1, true), scan
 assert(scanText:find("IsAlertInProgress [BoolProperty] = false", 1, true), scanText)
 assert(scanText:find("E Enemy_S type=nil hidden=nil target=Copy_0 focus=Copy_0 TargetActor=Copy_0", 1, true), scanText)
 assert(scanText:find("P BP_Partisan_Zorin_C_1  controller=? player=?", 1, true), scanText)
+assert(scanText:find("\nFog of war and cones of vision:\r\n  own fighter BP_Partisan_Zorin_C_1: fog timer nil, nil actors in its fog radius; fog functions: none", 1, true), scanText)
+assert(scanText:find("\n  enemy Enemy_H faces 45, its controller looks ?; its components:", 1, true), scanText)
 -- Mirror mode, shared state: damage to enemies both ways, the host's alert and restarts, Articy variables.
 reset()
 local fakeNow = 5000
@@ -921,7 +923,7 @@ copies = {}
 controller.SelectedPartisans = { keptZorin }
 start("Host", "mirror")
 assert(callbacks.F5 == nil and callbacks.F6 == nil, "F5/F6 still hand fighters over in mirror mode")
-assert(logged("Loaded 1%.8%.2 %(mirror%)%. Each player leads their own squad"), "mirror load line")
+assert(logged("Loaded 1%.8%.3 %(mirror%)%. Each player leads their own squad"), "mirror load line")
 runWorld(12)
 assert(not files["test/world.txt"]:find("\nY shared", 1, true), files["test/world.txt"])
 ticks[1]()
@@ -1148,6 +1150,113 @@ runWorld(12)
 assert(copies[2].destroyed, "the copy of a fighter that left the mission stayed")
 statics.BeginDeferredActorSpawnFromClass = storySpawn
 
+-- 1.8.3: where an enemy looks. The host sends its enemies' control rotation, player 2's copy of the enemy turns its
+-- controller the same way (and forgets any focus); an "E" line without it (1.8.2) still works.
+reset(); printed = {}
+local lookGuard = character("Guard_L", 3, { "BP_Enemy_C" }, 0, 0)
+lookGuard.Controller.GetControlRotation = function() return { Pitch = 0, Yaw = -120.4, Roll = 0 } end
+characters = { lookGuard }
+start("Host", "mirror")
+runWorld(6)
+assert(files["test/world.txt"]:find("\nE Guard_L 0 0 0 45 1 %-1 BP_Enemy_C %-120\n"), files["test/world.txt"])
+reset(); printed = {}
+local looks, focusCleared = {}, 0
+local function lookController(list)
+    return { IsValid = function() return true end, GetAddress = function() return 600 + #list end, StopMovement = function() end,
+        SetActorTickEnabled = function() end, BrainComponent = { IsRunning = function() return false end, StopLogic = function() end },
+        Blackboard = { IsValid = function() return true end, ClearValue = function() end },
+        SetControlRotation = function(_, rotation) list[#list + 1] = rotation.Yaw end,
+        K2_ClearFocus = function() focusCleared = focusCleared + 1 end }
+end
+local puppetL = character("Guard_L", 3, { "BP_Enemy_C" }, 500, 500)
+local puppetM = character("Guard_M", 3, { "BP_Enemy_C" }, 900, 900)
+local oldLooks = {}
+puppetL.Controller, puppetM.Controller = lookController(looks), lookController(oldLooks)
+characters = { character("BP_Partisan_Zorin_C_40", 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" }, 0, 0), puppetL, puppetM }
+copies = {}
+start("Client", "mirror")
+files["test/peer-world.txt"] = "M ?\nC BP_Enemy_C /Game/Chars/BP_Enemy.BP_Enemy_C\nS 6100 1\n" ..
+    "E Guard_L 500 500 0 90 1 -1 BP_Enemy_C -120\nE Guard_M 900 900 0 45 1 -1 BP_Enemy_C"
+runWorld(20)
+pairWorlds()
+runWorld(30)
+assert(looks[#looks] == -120, "the copy of the host's enemy does not look where the host's one looks: " .. tostring(looks[#looks]))
+assert(#looks >= 2 and #looks <= 6, "the look is not kept or is set on every tick: " .. #looks)
+assert(focusCleared >= 1, "the copy of the host's enemy kept its focus")
+assert(#oldLooks == 0, "an enemy line without a look turned the copy")
+assert(logged("Guard_L faces 45 here and 90 in the other game %(looks %-120 there%) for 2 s: something here turns it back"), "a body turned away not logged")
+
+-- 1.8.3: the fog of war. A copy of the other player's fighter has no fog timer (the game starts it for its own
+-- squad only): the fighter class's fog check runs on the copy every 0.2 s. A function that takes values, or one
+-- that switches the fog off, is never called.
+local function fogFunction(name, values)
+    return { GetFName = function() return fakeName(name) end,
+        ForEachProperty = function(_, cb) for _, value in ipairs(values or {}) do cb({ GetFName = function() return fakeName(value) end }) end end }
+end
+local fogChecks, fogToggled, fogStarts = 0, 0, 0
+local function fogSpawn(functions, extra)
+    return function(_, _, _, transform)
+        local copy = character("BP_Partisan_Zorin_C_" .. (2147300000 - #copies), 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" },
+            transform.Translation.X, transform.Translation.Y, { TypeState = 0, FogTimerHandle = { Handle = 0 },
+                CurrFogActors = { GetArrayNum = function() return 3 end } })
+        copy:GetClass():GetSuperStruct().ForEachFunction = function(_, cb) for _, fn in ipairs(functions) do cb(fn) end end
+        copy.CheckFog = function() fogChecks = fogChecks + 1 end
+        copy.ToggleFogCheck = function() fogToggled = fogToggled + 1 end
+        copy.UpdateFogRadius = function() fogToggled = fogToggled + 1 end
+        copy.StartFogTimer = function(self) fogStarts = fogStarts + 1; self.FogTimerHandle.Handle = 77 end
+        for k, v in pairs(extra or {}) do copy[k] = v end
+        copy.K2_DestroyActor = function() copy.destroyed = true end
+        copies[#copies + 1] = copy
+        characters[#characters + 1] = copy
+        return copy
+    end
+end
+local fogWorld = "M ?\nC BP_Partisan_Zorin_C /Game/Chars/BP_Partisan_Zorin.BP_Partisan_Zorin_C\nS 4400 1\n" ..
+    "P Cl_Zorin 100 0 0 0 1 -1 BP_Partisan_Zorin_C\nT Cl_Zorin 0 2 0 0 0 0 150"
+reset(); printed = {}
+statics.BeginDeferredActorSpawnFromClass = fogSpawn({ fogFunction("ToggleFogCheck"), fogFunction("UpdateFogRadius", { "NewRadius" }),
+    fogFunction("CheckFog", { "CallFunc_GetOverlappingActors_OverlappingActors", "Temp_int_Loop_Counter_Variable" }) })
+characters = { character("BP_Partisan_Zorin_C_41", 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" }, 5000, 5000) }
+copies = {}
+start("Host", "mirror")
+files["test/peer-world.txt"] = fogWorld
+runWorld(12)
+pairWorlds()
+assert(#copies == 1, "copies: " .. #copies)
+runWorld(120)
+assert(fogChecks >= 25, "the copy's fog check did not run: " .. fogChecks)
+assert(fogToggled == 0, "a fog function that takes values or switches the fog off was called")
+assert(logged("Fog functions of BP_Partisan_Zorin_C: BP_Partisan_C:ToggleFogCheck%(%), BP_Partisan_C:UpdateFogRadius%(NewRadius%), BP_Partisan_C:CheckFog%(%) %(start: nil, check: CheckFog%)"), "fog functions not logged")
+assert(logged("Copy BP_Partisan_Zorin_C_2147300000 %(Cl_Zorin%) has no fog timer: CheckFog runs here every 0%.2 s"), "fog check not logged")
+assert(logged("Copy BP_Partisan_Zorin_C_2147300000: CheckFog ran 25 times, 3 actors in its fog radius"), "fog check result not logged")
+-- A start function: called once, the game's own timer then runs.
+reset(); printed = {}
+fogChecks = 0
+statics.BeginDeferredActorSpawnFromClass = fogSpawn({ fogFunction("CheckFog"), fogFunction("StartFogTimer") })
+characters = { character("BP_Partisan_Zorin_C_42", 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" }, 5000, 5000) }
+copies = {}
+start("Host", "mirror")
+files["test/peer-world.txt"] = fogWorld
+runWorld(12)
+pairWorlds()
+runWorld(60)
+assert(fogStarts == 1 and fogChecks == 0, "the fog start was not called once: " .. fogStarts .. " starts, " .. fogChecks .. " checks")
+assert(logged("Copy BP_Partisan_Zorin_C_2147300000 %(Cl_Zorin%): started the fog of war with StartFogTimer"), "fog start not logged")
+assert(logged("Copy BP_Partisan_Zorin_C_2147300000: StartFogTimer took, its fog timer runs %(3 actors in its fog radius%)"), "fog start result not logged")
+-- A copy whose fog timer already runs is left alone.
+reset(); printed = {}
+fogStarts = 0
+statics.BeginDeferredActorSpawnFromClass = fogSpawn({ fogFunction("StartFogTimer") }, { FogTimerHandle = { Handle = 5 } })
+characters = { character("BP_Partisan_Zorin_C_43", 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" }, 5000, 5000) }
+copies = {}
+start("Host", "mirror")
+files["test/peer-world.txt"] = fogWorld
+runWorld(12)
+pairWorlds()
+runWorld(30)
+assert(fogStarts == 0 and logged("clears the fog of war by itself"), "a copy with a running fog timer was started again")
+statics.BeginDeferredActorSpawnFromClass = storySpawn
+
 -- The story: quest stages, a lost mission, triggers, cutscenes and saves, replayed only after the pairing.
 reset(); printed = {}
 local finished, plays, stops, skipsHere = {}, 0, 0, 0
@@ -1260,4 +1369,4 @@ FindFirstOf, FindAllOf = findBeforeScreen, findAllStory
 print = realPrint
 
 os.time, FindFirstOf, FindAllOf = realTime, findFirst, findAllBefore
-print("PASS Lua game API boundary: hand over several fighters (join mode), point and step orders, groups, stale and released assignments, client keys, own squads in mirror mode, copy poses and stuck copies, world pairing after loads, copy holds, story replay")
+print("PASS Lua game API boundary: hand over several fighters (join mode), point and step orders, groups, stale and released assignments, client keys, own squads in mirror mode, copy poses and stuck copies, world pairing after loads, copy holds, story replay, enemy look, fog of war for copies")

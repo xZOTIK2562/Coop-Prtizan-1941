@@ -61,6 +61,9 @@ local share = {
     cutscenes   = true,   -- a cutscene started in one game starts in the other; while it runs, no copies there
     cutsceneSkip = true,  -- a cutscene one player skips is skipped in the other game too
     warn        = true,   -- player 2 is warned when an enemy in the host's game notices one of their fighters
+    -- 1.8.3:
+    fog         = true,   -- the other player's fighters (their copies here) clear the fog of war here too
+    look        = true,   -- player 2's copies of the host's enemies look where the host's enemies look (their cone)
     -- F5 hands the host's selected fighters to player 2 (one shared squad, the host's). Off since 1.8.1: each player
     -- leads their own squad, and F5 is only the game's quick save. The join mode always hands fighters over.
     squad       = false,
@@ -635,9 +638,9 @@ local deaths = {}         -- local actor name -> true once the game ran Death fo
 local onPartisanDamage   -- set by the world section: (actor, damage)
 local onEnemyDamage      -- set by the world section: (actor, damage)
 local onAlert            -- set by the world section: (game state, first parameter)
-local quietTimes = {}
 local function rare(key, seconds, message) -- the same diagnostic line at most once per `seconds`
-    if os.time() - (quietTimes[key] or 0) >= seconds then quietTimes[key] = os.time(); log(message) end
+    key = "rare:" .. key -- kept with quiet's times (the main chunk has no room for another local, see fog)
+    if os.time() - (quietAt[key] or 0) >= seconds then quietAt[key] = os.time(); log(message) end
 end
 local gameHooks = { tries = 0, done = {} }
 local hookList = {
@@ -825,6 +828,28 @@ function pose.apply(entry, wanted)
         end
     end
     return done
+end
+
+-- Where an enemy looks (1.8.3). The host's guard had turned away from the host's fighter, while player 2's copy of
+-- the same guard looked the other way, its cone of vision straight at that fighter (with no alert: player 2's copies
+-- do not see, the host's game decides). The body turned with the host's guard, but an enemy looks where its AI
+-- controller points (the control rotation, which the game turns while a guard looks around), and the copy's
+-- controller no longer ticks (see holdPuppet): it kept pointing where the local AI had left it. The host now sends
+-- its enemies' control rotation (the last value of an "E" line), and the copy's controller is pointed the same way,
+-- again every second in case something turned it.
+function pose.look(entry, look)
+    entry.lookTicks = (entry.lookTicks or 0) + 1
+    if entry.lookSet == look and entry.lookTicks < 20 then return end
+    entry.lookTicks = 0
+    local controller
+    pcall(function() controller = entry.actor.Controller end)
+    if not controller or not controller:IsValid() then return end
+    local ok, err = pcall(function() controller:SetControlRotation({ Pitch = 0, Yaw = look, Roll = 0 }) end)
+    if not ok and not pose.failed.look then
+        pose.failed.look = true
+        log("Copies of the host's enemies cannot look where the host's enemies look: " .. tostring(err))
+    end
+    entry.lookSet = look
 end
 
 -- Last resort when the game's own death did not happen: let the body fall, or hide it.
@@ -1019,6 +1044,8 @@ local function holdPuppet(actor, state, enemy)
             if not blackboard or not blackboard:IsValid() then return end
             for _, key in ipairs(puppetKeyNames) do pcall(function() blackboard:ClearValue(key) end) end
         end)
+        -- 1.8.3: and whatever it was looking at (a focus turns the controller, see pose.look).
+        if share.look then pcall(function() controller:K2_ClearFocus() end) end
     end
     if (state.restarts or 0) >= 3 and not state.keep then
         -- The game keeps waking it up: take its controller away for good (it then slides instead of walking).
@@ -2179,9 +2206,19 @@ local function writeWorld()
                 local rotation = actor:K2_GetActorRotation()
                 local alive, health = lifeOf(actor, name)
                 if path and not classes[class] then classes[class] = true; lines[#lines + 1] = "C " .. class .. " " .. path end
-                lines[#lines + 1] = string.format("%s %s %d %d %d %d %d %d %s", kind, name,
+                -- 1.8.3: an enemy's line ends with where it looks (its AI controller's rotation), see pose.look.
+                local look = ""
+                if kind == "E" and share.look then
+                    pcall(function()
+                        local controller = actor.Controller
+                        if controller and controller:IsValid() then
+                            look = " " .. math.floor((controller:GetControlRotation().Yaw or 0) + 0.5)
+                        end
+                    end)
+                end
+                lines[#lines + 1] = string.format("%s %s %d %d %d %d %d %d %s%s", kind, name,
                     math.floor(position.X + 0.5), math.floor(position.Y + 0.5), math.floor(position.Z + 0.5),
-                    math.floor((rotation.Yaw or 0) + 0.5), alive, health, class)
+                    math.floor((rotation.Yaw or 0) + 0.5), alive, health, class, look)
                 if kind == "P" then
                     -- Our fighter's pose, for its copy in the other game; each change is logged, so the log shows
                     -- what hiding (crate, wall, bushes, a house) changes on a fighter.
@@ -2350,7 +2387,7 @@ local function readPeerWorld()
             if name then poses[name] = pose.parse(values) end
         elseif story.parse(line, peer) then -- quest stages, death screens, triggers, cutscenes, saves, warnings
         else
-            local entry = { line:match("^([PEN]) (%S+) (%-?%d+) (%-?%d+) (%-?%d+) (%-?%d+) ([01]) (%-?%d+) ?(%S*)") }
+            local entry = { line:match("^([PEN]) (%S+) (%-?%d+) (%-?%d+) (%-?%d+) (%-?%d+) ([01]) (%-?%d+) ?(%S*) ?(%-?%d*)") }
             if entry[1] then entries[#entries + 1] = entry end
         end
     end
@@ -2553,8 +2590,8 @@ local function readPeerWorld()
     end
 
     for _, parsed in ipairs(entries) do
-        local kind, name, x, y, z, yaw, alive, _, class = table.unpack(parsed)
-        x, y, z, yaw = tonumber(x), tonumber(y), tonumber(z), tonumber(yaw)
+        local kind, name, x, y, z, yaw, alive, _, class, look = table.unpack(parsed)
+        x, y, z, yaw, look = tonumber(x), tonumber(y), tonumber(z), tonumber(yaw), tonumber(look)
         local hostDead = alive == "0"
         local path = class ~= "" and classes[class]
         -- Which entries this side mirrors: the other squad (as a copy) always in mirror mode; on player 2 the
@@ -2620,7 +2657,7 @@ local function readPeerWorld()
             elseif entry.engine then
                 stats.engine = stats.engine + 1
             else
-                entry.target = { X = x, Y = y, Z = z, Yaw = yaw }
+                entry.target = { X = x, Y = y, Z = z, Yaw = yaw, Look = look }
                 entry.moveSent = false
                 local localDead = deaths[entry.localName] or fallen(entry.actor)
                 if hostDead and not entry.own and not entry.killed and settled then
@@ -2739,6 +2776,152 @@ function outbox.selected()
     return slots, hostOnly
 end
 
+-- ----------------------------------------------------------------- fog --
+-- The fog of war (1.8.3). A fighter of the squad clears the fog around it: the game starts a timer on it
+-- (BP_Partisan.FogTimerHandle) that checks every CheckFogTIme (0.2 s) which actors are inside the fighter's
+-- FogOfWarRadiusCollision sphere (PrevFogActors, CurrFogActors). The 1.8.1 scan showed the host's Zorin with a
+-- running timer and 14 actors in CurrFogActors, and every copy of player 2's fighters with no timer and an empty
+-- list: the game starts the timer only for its own squad (its fighters still waiting at the start of the mission had
+-- none either). So the host never saw player 2's fighters clear the fog. A copy now gets the same check: the fighter
+-- class's own fog function, found by its name, is started once (a "start" kind: the game then runs its own timer)
+-- or run here every 0.2 s (a "check" kind). Only functions that take no values are called; what was found and what
+-- it did is logged, and the scan lists every fog function and object.
+local fog = { classes = {}, ticks = 0,
+    skip = { "off", "disable", "stop", "clear", "remove", "hide", "end", "finish", "toggle", "delegate", "ubergraph" },
+    start = { "start", "init", "enable", "activate", "begin", "settimer" },
+    check = { "check", "update", "tick", "refresh", "calc", "process", "reveal", "overlap" },
+    -- The compiler's own values of a blueprint function (after its parameters): not parameters.
+    locals = { "CallFunc_", "K2Node_", "Temp_", "Local_" } }
+function fog.kindOf(lower)
+    if not lower:find("fog", 1, true) then return nil end
+    for _, word in ipairs(fog.skip) do if lower:find(word, 1, true) then return nil end end
+    for _, word in ipairs(fog.start) do if lower:find(word, 1, true) then return "start" end end
+    for _, word in ipairs(fog.check) do if lower:find(word, 1, true) then return "check" end end
+end
+-- The parameters of a game function: its first values, up to the first local one. "ReturnValue" is no input.
+function fog.parameters(fn)
+    local names, done = {}, false
+    pcall(function()
+        fn:ForEachProperty(function(property)
+            if done then return true end
+            local name = property:GetFName():ToString()
+            for _, prefix in ipairs(fog.locals) do
+                if name:sub(1, #prefix) == prefix then done = true; return true end
+            end
+            if name ~= "ReturnValue" then names[#names + 1] = name end
+        end)
+    end)
+    return names
+end
+-- Fog functions of an object's class and its parents (blueprints only), once per class.
+function fog.functionsOf(object)
+    local className = "?"
+    pcall(function() className = object:GetClass():GetFName():ToString() end)
+    local known = fog.classes[className]
+    if known then return known end
+    known = { list = {} }
+    fog.classes[className] = known
+    local ok, class = pcall(function() return object:GetClass() end)
+    while ok and class and class:IsValid() do
+        local owner = class:GetFName():ToString()
+        pcall(function()
+            class:ForEachFunction(function(fn)
+                local name = fn:GetFName():ToString()
+                local lower = name:lower()
+                if lower:find("fog", 1, true) then
+                    local parameters = fog.parameters(fn)
+                    known.list[#known.list + 1] = owner .. ":" .. name .. "(" .. table.concat(parameters, ", ") .. ")"
+                    local kind = fog.kindOf(lower)
+                    if kind and #parameters == 0 and not known[kind] then known[kind] = name end
+                end
+            end)
+        end)
+        local nextOk, super = pcall(function() return class:GetSuperStruct() end)
+        if not nextOk or not super or not super:IsValid() or super:GetFullName():find("/Script/", 1, true) then break end
+        class = super
+    end
+    log(string.format("Fog functions of %s: %s%s", className, #known.list > 0 and table.concat(known.list, ", ") or "none",
+        (known.start or known.check) and (" (start: " .. tostring(known.start) .. ", check: " .. tostring(known.check) .. ")") or ""))
+    return known
+end
+function fog.timer(actor)
+    local handle
+    pcall(function() handle = actor.FogTimerHandle.Handle end)
+    return tonumber(handle)
+end
+function fog.count(actor)
+    local count
+    pcall(function() count = actor.CurrFogActors:GetArrayNum() end)
+    return count
+end
+-- A new copy: does it clear the fog already, and if not, how to make it.
+function fog.begin(entry, state)
+    local actor, label = entry.actor, tostring(entry.localName) .. " (" .. tostring(view.copySource[entry.localName or ""] or "?") .. ")"
+    local timer = fog.timer(actor)
+    if timer and timer ~= 0 then
+        state.done = true
+        log("Copy " .. label .. " clears the fog of war by itself (its fog timer runs)")
+        return
+    end
+    local found = fog.functionsOf(actor)
+    if found.start then
+        local ok, err = pcall(function() actor[found.start](actor) end)
+        state.started, state.verifyAt = found.start, fog.ticks + 5 -- checked a second later
+        log("Copy " .. label .. ": started the fog of war with " .. found.start .. (ok and "" or (" (failed: " .. tostring(err) .. ")")))
+    elseif found.check then
+        state.check = found.check
+        log("Copy " .. label .. " has no fog timer: " .. found.check .. " runs here every 0.2 s, as the game's timer does for its own fighters")
+    else
+        state.done = true
+        rare("fog-none", 600, "Copy " .. label .. " has no fog timer and no fog function was found to start one: it cannot clear the fog of war here yet")
+    end
+end
+-- Every 0.2 s (4 ticks of 50 ms).
+function fog.tick()
+    if not share.fog or coopMode ~= "mirror" then return end
+    fog.ticks = fog.ticks + 1
+    for _, entry in pairs(view.entries) do
+        local actor = entry.actor
+        if entry.squad and entry.copy and not entry.killed and actor:IsValid() then
+            local state = entry.fog
+            if not state then
+                state = {}
+                entry.fog = state
+                fog.begin(entry, state)
+            elseif state.verifyAt and fog.ticks >= state.verifyAt then
+                state.verifyAt = nil
+                local timer = fog.timer(actor)
+                local found = fog.functionsOf(actor)
+                if timer and timer ~= 0 then
+                    state.done = true
+                    log(string.format("Copy %s: %s took, its fog timer runs (%s actors in its fog radius)", tostring(entry.localName), state.started, tostring(fog.count(actor))))
+                elseif found.check then
+                    state.check = found.check
+                    log("Copy " .. tostring(entry.localName) .. ": " .. state.started .. " started no fog timer: " .. found.check .. " runs here every 0.2 s")
+                else
+                    state.done = true
+                    log("Copy " .. tostring(entry.localName) .. ": " .. state.started .. " started no fog timer, and there is no fog check to run here")
+                end
+            end
+            if state.check then
+                local ok, err = pcall(function() actor[state.check](actor) end)
+                if ok then
+                    state.runs = (state.runs or 0) + 1
+                    if state.runs == 25 then -- 5 s later: did it see anything?
+                        log(string.format("Copy %s: %s ran 25 times, %s actors in its fog radius", tostring(entry.localName), state.check, tostring(fog.count(actor))))
+                    end
+                else
+                    state.failures = (state.failures or 0) + 1
+                    if state.failures >= 5 then
+                        log("Copy " .. tostring(entry.localName) .. ": " .. state.check .. " keeps failing, stopped: " .. tostring(err))
+                        state.check, state.done = nil, true
+                    end
+                end
+            end
+        end
+    end
+end
+
 -- Movement: a copy walks to the target with its own controller (MoveToLocation), so it animates.
 -- Far behind (teleports, loading, no navigation) it is placed directly; standing still it turns.
 -- A copy whose walk ends short of the target (1.8.0: the real fighter hid behind a crate, the copy's path ended
@@ -2808,7 +2991,19 @@ local function smoothWorld()
                 if math.abs(turn) > 5 then
                     pcall(function() actor:K2_SetActorRotation({ Pitch = 0, Yaw = (rotation.Yaw or 0) + turn * 0.3, Roll = 0 }, true) end)
                 end
+                -- 1.8.3: a body that stays turned away from the other game's one for 2 s (40 ticks) is logged: then
+                -- something here keeps turning it back.
+                if math.abs(turn) > 30 then
+                    entry.turnTicks = (entry.turnTicks or 0) + 1
+                    if entry.turnTicks == 40 then
+                        rare("turn:" .. key, 120, string.format("%s faces %d here and %d in the other game (looks %s there) for 2 s: something here turns it back",
+                            tostring(entry.localName), math.floor((rotation.Yaw or 0) + 0.5), target.Yaw, tostring(target.Look)))
+                    end
+                else
+                    entry.turnTicks = 0
+                end
             end
+            if target.Look and share.look and entry.kind == "E" and not entry.own then pose.look(entry, target.Look) end
         end
     end
 end
@@ -3333,6 +3528,10 @@ local function worldLoop()
         ok, err = pcall(story.watchSpotted)
         if not ok then rare("spotted", 30, "Spotted watch: " .. tostring(err)) end
     end
+    if worldLoopTicks % 4 == 2 then
+        ok, err = pcall(fog.tick)
+        if not ok then rare("fog", 30, "Fog of war: " .. tostring(err)) end
+    end
     ok, err = pcall(checks.tick)
     if not ok then rare("checks", 60, "Sync check: " .. tostring(err)) end
     ok, err = pcall(smoothWorld)
@@ -3492,7 +3691,8 @@ end
 local scanPath = mailbox:gsub("/[^/]*$", "") .. "/Scan-" .. role .. ".txt"
 local interesting = { "health", "dead", "alive", "alert", "detect", "visib", "seen", "spot", "fog", "hidden",
     "state", "team", "faction", "enemy", "target", "quest", "objective", "task", "goal", "mission", "complete", "progress",
-    "squad", "partisan", "member", "perception", "sense", "attack", "aggro", "combat", "battle", "selected", "player" }
+    "squad", "partisan", "member", "perception", "sense", "attack", "aggro", "combat", "battle", "selected", "player",
+    "cone", "vision", "sight", "look", "rotat", "focus", "radius" } -- where enemies look, 1.8.3
 
 -- One value as text: an object by name, "none" for an empty reference, plain values as they are.
 local function itemText(item)
@@ -3625,7 +3825,8 @@ end
 local functionWords = { "interact", "dialog", "talk", "quest", "task", "objective", "use", "pickup", "loot",
     "die", "death", "dead", "kill", "damage", "alert", "detect", "door", "open",
     "target", "attack", "shoot", "fire", "aim", "team", "percept", "sense", "squad", "select", "partisan", "enemy",
-    "save", "load", "overlap", "begin", "trigger", "sequence", "cinematic", "skip", "finish" } -- the story, 1.8.2
+    "save", "load", "overlap", "begin", "trigger", "sequence", "cinematic", "skip", "finish", -- the story, 1.8.2
+    "fog", "cone", "vision", "sight", "look", "rotat", "focus", "radius" } -- fog of war and where enemies look, 1.8.3
 function functionLines(object, limit)
     local lines = {}
     local ok, class = pcall(function() return object:GetClass() end)
@@ -3786,6 +3987,59 @@ function scan(reason)
             end
         end)
     end
+    -- 1.8.3: the fog of war and where enemies look. Our fighter, a copy and the controller with their fog timer and
+    -- every fog function; one enemy's components (its cone of vision among them) with their rotation; every object
+    -- of a fog or cone class and every fog material parameter collection.
+    out[#out + 1] = ""
+    out[#out + 1] = "Fog of war and cones of vision:"
+    for _, item in ipairs({ { "own fighter", firstOwn }, { "copy", firstCopy }, { "controller", partisanController() } }) do
+        pcall(function()
+            local label, object = item[1], item[2]
+            if not object or not object:IsValid() then return end
+            local found = fog.functionsOf(object)
+            out[#out + 1] = string.format("  %s %s: fog timer %s, %s actors in its fog radius; fog functions: %s", label,
+                fname(object) or "?", tostring(fog.timer(object)), tostring(fog.count(object)),
+                #found.list > 0 and table.concat(found.list, ", ") or "none")
+        end)
+    end
+    pcall(function()
+        for _, actor in ipairs(FindAllOf("Character") or {}) do
+            if actor:IsValid() and isEnemy(actor) and not view.hiddenByUs[fname(actor) or ""] then
+                local rotation = actor:K2_GetActorRotation()
+                local look = "?"
+                pcall(function() look = tostring(math.floor(actor.Controller:GetControlRotation().Yaw + 0.5)) end)
+                out[#out + 1] = string.format("  enemy %s faces %d, its controller looks %s; its components:", fname(actor) or "?",
+                    math.floor((rotation.Yaw or 0) + 0.5), look)
+                componentClass = componentClass or StaticFindObject("/Script/Engine.ActorComponent")
+                actor:K2_GetComponentsByClass(componentClass):ForEach(function(_, element)
+                    local part = element:get()
+                    if part and part:IsValid() then
+                        local text = "    " .. part:GetClass():GetFName():ToString() .. " " .. (fname(part) or "?")
+                        pcall(function() text = text .. " yaw " .. math.floor((part:K2_GetComponentRotation().Yaw or 0) + 0.5) end)
+                        out[#out + 1] = text
+                    end
+                end)
+                break
+            end
+        end
+    end)
+    pcall(function()
+        local shown = 0
+        ForEachUObject(function(object)
+            if shown >= 30 then return end
+            local ok, className = pcall(function() return object:GetClass():GetFName():ToString() end)
+            if not ok or not className then return end
+            local lower = className:lower()
+            local fogClass = (lower:find("fog", 1, true) or lower:find("cone", 1, true) or lower:find("vision", 1, true))
+                and not lower:find("widget", 1, true) and not lower:find("affectcomponent", 1, true)
+            local collection = lower:find("materialparametercollection", 1, true)
+                and (fname(object) or ""):lower():find("fog", 1, true)
+            if fogClass or collection then
+                shown = shown + 1
+                describe(object, true)
+            end
+        end)
+    end)
     pcall(function()
         ForEachUObject(function(object)
             if count >= 160 then return end
@@ -3854,7 +4108,7 @@ if role == "Host" then
         if not ok then log(tostring(err)) end
     end)
     LoopInGameThreadWithDelay(50, worldLoop)
-    log("Loaded 1.8.2 (" .. coopMode .. "). " .. (shared.handsOver() and "F5 hands the selected fighters to player 2 (up to 6). F6 takes them back."
+    log("Loaded 1.8.3 (" .. coopMode .. "). " .. (shared.handsOver() and "F5 hands the selected fighters to player 2 (up to 6). F6 takes them back."
         or "Each player leads their own squad; F5 and F6 are left to the game (F5 is its quick save)."))
 elseif role == "Client" then
     bindControl(controls.move, function() moveToCursor(false) end)
@@ -3883,7 +4137,7 @@ elseif role == "Client" then
         if not ok then log(tostring(err)) end
     end)
     LoopInGameThreadWithDelay(50, worldLoop)
-    log("Loaded 1.8.2 (" .. coopMode .. "). " .. (shared.handsOver() and "Right click sends handed-over fighters to the cursor, Shift+right click adds to the route, 1..6 pick fighters, 0 picks all, Delete stops."
+    log("Loaded 1.8.3 (" .. coopMode .. "). " .. (shared.handsOver() and "Right click sends handed-over fighters to the cursor, Shift+right click adds to the route, 1..6 pick fighters, 0 picks all, Delete stops."
         or "Each player leads their own squad with the game's own controls."))
 else
     error("Unknown second-fighter role")
