@@ -1,6 +1,6 @@
 {
   "name": "partisans-1941-launcher",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "private": true,
   "dependencies": {
     "electron-store": "^11.0.2",

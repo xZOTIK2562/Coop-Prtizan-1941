@@ -458,6 +458,40 @@ runWorld(12)
 assert(counter.Value == 5 and setCalls[#setCalls] == "Quest.Count", "host Articy value not applied")
 assert(talked.Value == true, "host state undid our fresh change")
 assert(not files["test/world.txt"]:find("Quest.Count", 1, true), "applied Articy value was sent back")
+-- Quests are read, not hooked: plain fields of the quest keepers are logged once and then on each change.
+local function plainProperty(name, kind)
+    return { GetFName = function() return fakeName(name) end,
+        GetClass = function() return { GetFName = function() return fakeName(kind) end } end }
+end
+local nativeKeeperClass = { IsValid = function() return true end, GetFullName = function() return "Class /Script/Engine.Actor" end }
+local keeperClass = { IsValid = function() return true end, GetFullName = function() return "BlueprintGeneratedClass /Game/Q.BP_QuestKeeper_C" end,
+    GetSuperStruct = function() return nativeKeeperClass end,
+    ForEachProperty = function(_, cb)
+        for _, p in ipairs({ { "Stage", "IntProperty" }, { "bActive", "BoolProperty" }, { "Title", "TextProperty" }, { "Data", "StructProperty" } }) do
+            cb(plainProperty(p[1], p[2]))
+        end
+    end }
+local structRead = false
+local keeperFields = { Stage = 1, bActive = false, Title = { ToString = function() return "Go to the camp" end } }
+local keeper = setmetatable({ IsValid = function() return true end, GetFName = function() return fakeName("Keeper_Q") end,
+    GetClass = function() return keeperClass end }, { __index = function(_, key)
+        if key == "Data" then structRead = true end
+        return keeperFields[key]
+    end })
+myState.QuestKeepers = { ForEach = function(_, cb) cb(1, { get = function() return keeper end }) end }
+local questLogged = {}
+print = function(text) questLogged[#questLogged + 1] = text end
+runWorld(45)
+keeperFields.Stage, keeperFields.bActive = 2, true
+runWorld(45)
+print = realPrint
+local questText = table.concat(questLogged, "\n")
+assert(questText:find("Quest keeper Keeper_Q: Stage=1, Title=Go to the camp, bActive=false", 1, true), questText)
+assert(questText:find("Quest state: Keeper_Q: Stage 1 -> 2, bActive false -> true", 1, true), questText)
+assert(questText:find("Quest keepers here: 1 (Keeper_Q)", 1, true), questText)
+assert(not structRead, "a struct field of a quest keeper was read")
+for path in pairs(hooks) do assert(not path:find("Quest", 1, true), "a quest function was hooked: " .. path) end
+myState.QuestKeepers = nil
 
 -- Host side: its enemies' damage and alert go out, player 2's hits land on the real enemy.
 reset()
@@ -477,7 +511,7 @@ hooks[enemyDamageHook]({ get = function() return realEnemy end }, { get = functi
 myState.IsAlertInProgress = true
 hooks["/Game/BluePrints/GameModes/Partisans/GameStates/Partisans_GameState.Partisans_GameState_C:CallAlertStarted"]({ get = function() return myState end }, { get = function() return realEnemy end })
 runWorld(6)
-assert(files["test/world.txt"]:find("D 1 Enemy_H2 20.0", 1, true) and files["test/world.txt"]:find("A 1 1 o:Enemy_H2", 1, true), files["test/world.txt"])
+assert(files["test/world.txt"]:find("D 1 Enemy_H2 20.0", 1, true) and files["test/world.txt"]:find("A 1 1 -", 1, true), files["test/world.txt"])
 files["test/peer-world.txt"] = "M ?\nS 88 1\nD 3 Enemy_H2 7.0"
 runWorld(12)
 assert(#damaged == 1 and damaged[1][1] == realEnemy and damaged[1][2] == 7, "player 2's hit not applied on the host")

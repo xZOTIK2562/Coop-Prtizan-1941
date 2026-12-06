@@ -46,7 +46,7 @@ local share = {
     enemyDamage = true,   -- damage to enemies, both ways (a hit in one game hits the same enemy in the other)
     alert       = true,   -- an alert in the host's game starts in player 2's game too
     articy      = true,   -- Articy global variables (dialogue, quest and tutorial flags): kept equal, host first
-    questLog    = true,   -- log every call of the quest keepers' functions (to sync quests in the next step)
+    questLog    = true,   -- log the quest keepers' state changes (read only; to sync quests in the next step)
     restart     = true,   -- when the host restarts the mission, player 2's game restarts it too
 }
 
@@ -451,10 +451,10 @@ local function hookGame()
                     local got, damage = pcall(function() return first:get() end)
                     if got and type(damage) == "number" and onEnemyDamage then onEnemyDamage(actor, damage) end
                 elseif kind == "alert" then
-                    local argument
-                    pcall(function() argument = first:get() end)
-                    rare("alert", 5, "Alert started in this game (" .. role .. "), parameter: " .. tostring(argument and (fname(argument) or argument)))
-                    if onAlert then onAlert(actor, argument) end
+                    -- Its parameter is not read: reading parameters of game functions of unknown shape crashed
+                    -- UE4SS in 1.6.0 (quest functions). Player 2's game starts its alert without one.
+                    rare("alert", 5, "Alert started in this game (" .. role .. ")")
+                    if onAlert then onAlert(actor, nil) end
                 end
             end)
         end
@@ -1095,44 +1095,56 @@ local function applyArticy(changes)
 end
 
 -- ------------------------------------------------------------- quests --
--- Which quest functions run, with what: once a mission has quest keepers, every function of their classes is
--- hooked and its calls are logged. That shows what to replay in the other game to share quests.
-local questHooks = { done = {}, classes = {}, logged = 0, world = nil }
-local questSkip = { "^ExecuteUbergraph", "^UserConstructionScript", "^Receive", "Tick", "^Get", "^Is", "^Has", "^Can", "^Should" }
-local function hookQuestClass(class)
-    while class and class:IsValid() do
-        local className = class:GetFName():ToString()
-        if questHooks.classes[className] or class:GetFullName():find("/Script/", 1, true) then return end
-        questHooks.classes[className] = true
-        class:ForEachFunction(function(fn)
-            local name = fn:GetFName():ToString()
-            for _, pattern in ipairs(questSkip) do if name:find(pattern) then return end end
-            local path = fn:GetFullName():gsub("^Function ", "")
-            if questHooks.done[path] then return end
-            questHooks.done[path] = pcall(RegisterHook, path, function(context, first)
-                if questHooks.logged >= 400 then return end
-                local owner, argument = "?", ""
-                pcall(function() owner = fname(context:get()) or "?" end)
-                pcall(function()
-                    local value = first:get()
-                    local kind = type(value)
-                    if kind == "number" or kind == "boolean" or kind == "string" then argument = tostring(value)
-                    elseif value ~= nil then argument = fname(value) or tostring(value) end
-                end)
-                if os.time() - (quietTimes["q:" .. path] or 0) >= 1 then
-                    quietTimes["q:" .. path] = os.time()
-                    questHooks.logged = questHooks.logged + 1
-                    log(string.format("Quest call: %s:%s(%s)", owner, name, argument))
+-- What the quest keepers do: their plain fields (flags, counters, states, texts) are read every two seconds and
+-- each change is logged, to learn what to replay in the other game. Read only, no hooks: 1.6.0 hooked every quest
+-- function and logged its first parameter, and reading such a parameter crashed the game inside UE4SS.
+local questWatch = { world = nil, keepers = {}, logged = 0, list = nil }
+local plainKinds = { BoolProperty = true, IntProperty = true, Int64Property = true, FloatProperty = true,
+    ByteProperty = true, EnumProperty = true, NameProperty = true, StrProperty = true, TextProperty = true }
+local function plainFields(object)
+    local fields, count = {}, 0
+    local ok, class = pcall(function() return object:GetClass() end)
+    while ok and class and class:IsValid() and count < 200 do
+        local native = true
+        pcall(function() native = class:GetFullName():find("/Script/", 1, true) ~= nil end)
+        if native then break end
+        pcall(function()
+            class:ForEachProperty(function(property)
+                local kind
+                pcall(function() kind = property:GetClass():GetFName():ToString() end)
+                if not plainKinds[kind] then return end
+                local name = property:GetFName():ToString()
+                local got, value = pcall(function() return object[name] end)
+                if not got or value == nil then return end
+                if type(value) == "userdata" or type(value) == "table" then -- FName, FString, FText
+                    local text
+                    pcall(function() text = value:ToString() end)
+                    value = text
+                end
+                if value ~= nil and fields[name] == nil then
+                    if type(value) == "number" and value ~= math.floor(value) then value = string.format("%.2f", value) end
+                    fields[name] = (tostring(value):gsub("[\r\n]", " ")):sub(1, 80)
+                    count = count + 1
                 end
             end)
         end)
-        class = class:GetSuperStruct()
+        ok, class = pcall(function() return class:GetSuperStruct() end)
     end
+    return fields
+end
+
+local function questLine(message)
+    if questWatch.logged >= 400 then return end
+    questWatch.logged = questWatch.logged + 1
+    log(message)
+    if questWatch.logged == 400 then log("Quest log: 400 lines in this mission, the rest is not logged") end
 end
 
 local function watchQuests()
     if not share.questLog then return end
-    if questHooks.world == view.worldKey then return end
+    if questWatch.world ~= view.worldKey then
+        questWatch.world, questWatch.keepers, questWatch.logged, questWatch.list = view.worldKey, {}, 0, nil
+    end
     local state = gameState()
     if not state then return end
     local keepers = {}
@@ -1142,19 +1154,35 @@ local function watchQuests()
             if keeper and keeper:IsValid() then keepers[#keepers + 1] = keeper end
         end)
     end)
-    if #keepers == 0 then return end
-    questHooks.world = view.worldKey
     local names = {}
     for _, keeper in ipairs(keepers) do
-        names[#names + 1] = fname(keeper) or "?"
-        pcall(hookQuestClass, keeper:GetClass())
+        local name = fname(keeper) or "?"
+        names[#names + 1] = name
+        local fields = plainFields(keeper)
+        local known = questWatch.keepers[name]
+        if not known then
+            questWatch.keepers[name] = fields
+            local parts = {}
+            for field, value in pairs(fields) do parts[#parts + 1] = field .. "=" .. value end
+            table.sort(parts)
+            questLine("Quest keeper " .. name .. ": " .. table.concat(parts, ", "):sub(1, 1500))
+        else
+            local changes = {}
+            for field, value in pairs(fields) do
+                if known[field] ~= value then
+                    changes[#changes + 1] = field .. " " .. tostring(known[field]) .. " -> " .. value
+                    known[field] = value
+                end
+            end
+            table.sort(changes)
+            if #changes > 0 then questLine("Quest state: " .. name .. ": " .. table.concat(changes, ", "):sub(1, 1500)) end
+        end
     end
-    pcall(function()
-        hookQuestClass(StaticFindObject("/Game/UI/Widget/Player/QuestMenu/UI_QuestMenu.UI_QuestMenu_C"))
-    end)
-    local hooked = 0
-    for _, ok in pairs(questHooks.done) do if ok then hooked = hooked + 1 end end
-    log("Quest keepers here: " .. #keepers .. " (" .. table.concat(names, ", ") .. "), quest functions hooked: " .. hooked)
+    local list = table.concat(names, ", ")
+    if list ~= questWatch.list then
+        if questWatch.list or #names > 0 then questLine("Quest keepers here: " .. #names .. " (" .. list:sub(1, 1500) .. ")") end
+        questWatch.list = list
+    end
 end
 
 -- ------------------------------------------------------------ snapshot --
@@ -2077,7 +2105,7 @@ if role == "Host" then
         if not ok then log(tostring(err)) end
     end)
     LoopInGameThreadWithDelay(50, worldLoop)
-    log("Loaded 1.6.0 (" .. coopMode .. "). F5 hands the selected fighters to player 2 (up to 6). F6 takes them back.")
+    log("Loaded 1.6.1 (" .. coopMode .. "). F5 hands the selected fighters to player 2 (up to 6). F6 takes them back.")
 elseif role == "Client" then
     bindControl(controls.move, function() moveToCursor(false) end)
     bindControl(controls.addToRoute, function() moveToCursor(true) end)
@@ -2100,7 +2128,7 @@ elseif role == "Client" then
         if not ok then log(tostring(err)) end
     end)
     LoopInGameThreadWithDelay(50, worldLoop)
-    log("Loaded 1.6.0 (" .. coopMode .. "). Right click sends fighters to the cursor, Shift+right click adds to the route, 1..6 pick fighters, 0 picks all, Delete stops.")
+    log("Loaded 1.6.1 (" .. coopMode .. "). Right click sends fighters to the cursor, Shift+right click adds to the route, 1..6 pick fighters, 0 picks all, Delete stops.")
 else
     error("Unknown second-fighter role")
 end
