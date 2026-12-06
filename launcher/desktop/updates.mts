@@ -50,17 +50,3 @@ export async function checkLocalUpdates(current: string, adjacent: string, bundl
   if (!bundledVersion) throw new Error("Каталог latest.yml не найден. Укажи HTTPS-канал в настройках.");
   return `Текущая версия ${current}. Проверен встроенный каталог. Для поиска новых выпусков через интернет укажи канал обновлений в настройках.`;
 }
-
-export async function checkOnlineUpdates(current: string, channel: string) {
-  const { default: updater } = await import("electron-updater");
-  const { autoUpdater } = updater;
-  autoUpdater.autoDownload = false;
-  autoUpdater.autoInstallOnAppQuit = false;
-  autoUpdater.allowDowngrade = false;
-  autoUpdater.setFeedURL({ provider: "generic", url: updateChannel(channel) });
-  const result = await autoUpdater.checkForUpdates();
-  if (!result) throw new Error("Сетевой каталог доступен в собранной версии лаунчера.");
-  return result.isUpdateAvailable
-    ? `На сервере доступна версия ${result.updateInfo.version}. Текущая версия ${current}.`
-    : `На сервере обновлений нет. Текущая версия ${current}.`;
-}

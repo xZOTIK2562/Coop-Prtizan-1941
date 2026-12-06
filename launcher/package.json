@@ -1,13 +1,10 @@
 {
   "name": "partisans-1941-launcher",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "private": true,
   "dependencies": {
     "electron-store": "^11.0.2",
-    "electron-updater": "^6.8.11",
     "koffi": "3.4.0",
-    "react": "^19.3.1",
-    "react-dom": "^19.3.1",
     "semver": "7.8.6",
     "steamworks.js": "^0.4.0",
     "yaml": "2.9.1"
@@ -20,6 +17,8 @@
     "@types/semver": "7.8.0",
     "electron": "^38.8.6",
     "electron-builder": "26.18.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "resedit": "^2.0.3",
     "tailwindcss": "^4.3.5",
     "typescript": "^5.9.3",
@@ -35,7 +34,8 @@
     "start": "electron .",
     "demo": "electron . --mock",
     "smoke": "electron . --mock --smoke",
-    "dist": "npm run build && electron-builder --win --x64"
+    "dist": "npm run build && electron-builder --win --x64",
+    "test:update": "node scripts/test-selfupdate.mjs"
   },
   "build": {
     "appId": "org.partisans1941.fancoop",
@@ -47,7 +47,10 @@
     "files": [
       "dist/**/*",
       "dist-desktop/**/*",
-      "package.json"
+      "package.json",
+      "!node_modules/steamworks.js/dist/{linux64,osx}/**",
+      "!node_modules/steamworks.js/dist/win64/*.lib",
+      "!node_modules/@koromix/koffi-{linux,darwin,freebsd,openbsd}-*/**"
     ],
     "asarUnpack": [
       "node_modules/steamworks.js/**/*",
@@ -77,6 +80,7 @@
       "artifactName": "Партизаны 1941.exe",
       "unpackDirName": true
     },
-    "afterPack": "scripts/set-exe-icon.cjs"
+    "afterPack": "scripts/set-exe-icon.cjs",
+    "compression": "maximum"
   }
 }

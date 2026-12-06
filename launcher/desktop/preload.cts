@@ -33,6 +33,11 @@ contextBridge.exposeInMainWorld("launcher", {
     ipcRenderer.on("launcher:update-available", handler);
     return () => ipcRenderer.removeListener("launcher:update-available", handler);
   },
+  onUpdateProgress: (listener: (progress: { version: string; received: number; total: number; speed: number }) => void) => {
+    const handler = (_event: unknown, progress: { version: string; received: number; total: number; speed: number }) => listener(progress);
+    ipcRenderer.on("launcher:update-progress", handler);
+    return () => ipcRenderer.removeListener("launcher:update-progress", handler);
+  },
   installUpdate: () => request("launcher:install-update"),
   lobby: () => request("launcher:lobby"),
   ready: () => request("launcher:ready"),

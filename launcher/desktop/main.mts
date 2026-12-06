@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { gameId, isGameRunning, launchSteamGame, validateInstalledGame } from "./game.mjs";
 import { checkLocalUpdates, localVersion, updateCatalog } from "./updates.mjs";
 import semver from "semver";
-import { downloadBundle, fetchManifest, installScript, isNewer, manifestUrl, type UpdateManifest } from "./selfupdate.mjs";
+import { downloadUpdate, fetchManifest, installScript, isNewer, manifestUrl, pickDownload, type UpdateManifest } from "./selfupdate.mjs";
 import { coopPeer, launchBlocker, missions, MockLobbyService, type LobbyService, type LobbyType, type Room } from "./lobbies.mjs";
 import { SteamLobbyService } from "./steam.mjs";
 
@@ -89,7 +89,8 @@ function initialize() {
  * set in the settings window or with PARTISANS_UPDATE_URL. See desktop/selfupdate.mts for the manifest format.
  */
 const defaultUpdateChannel = "https://github.com/xZOTIK2562/Coop-Prtizan-1941/releases/latest/download/latest.json";
-const updateChannelUrl = () => (settings.get("updateUrl") as string) || process.env.PARTISANS_UPDATE_URL || defaultUpdateChannel;
+// The smoke test checks the bundled catalog instead of going online.
+const updateChannelUrl = () => smoke ? "" : (settings.get("updateUrl") as string) || process.env.PARTISANS_UPDATE_URL || defaultUpdateChannel;
 const stableExeName = "Партизаны 1941.exe";
 let availableUpdate: UpdateManifest | undefined;
 let installing = false;
@@ -105,6 +106,12 @@ async function installedVersion() {
 }
 let installed = "";
 
+/** What the renderer shows on the update button: the version and how much will be downloaded. */
+function updateInfo(update: UpdateManifest) {
+  const { part, kind } = pickDownload(update, app.getVersion());
+  return { version: update.version, notes: update.notes, size: part.size, kind };
+}
+
 async function lookForUpdate() {
   const channel = updateChannelUrl();
   if (!channel) return undefined;
@@ -112,13 +119,13 @@ async function lookForUpdate() {
   installed = await installedVersion();
   availableUpdate = isNewer(manifest, installed) ? manifest : undefined;
   log(`Update check: channel ${manifestUrl(channel)}, latest ${manifest.version}, current ${installed}`);
-  if (availableUpdate) window?.webContents.send("launcher:update-available", { version: availableUpdate.version, notes: availableUpdate.notes });
+  if (availableUpdate) window?.webContents.send("launcher:update-available", updateInfo(availableUpdate));
   return manifest;
 }
 
 function state() {
   const launchClosesLobby = !mock && usesGameAppId;
-  return { mock, error, launchClosesLobby, update: availableUpdate && { version: availableUpdate.version, notes: availableUpdate.notes }, profile: service?.profile() ?? null, missions, invite: joining, friends: service?.friends() ?? [] };
+  return { mock, error, launchClosesLobby, update: availableUpdate && updateInfo(availableUpdate), profile: service?.profile() ?? null, missions, invite: joining, friends: service?.friends() ?? [] };
 }
 function lobbyService() {
   if (!service) throw new Error("Steam пока недоступен.");
@@ -357,8 +364,19 @@ const commands: Record<string, (value: any) => unknown> = {
     if (installing) return "Обновление уже скачивается.";
     installing = true;
     try {
-      const zip = await downloadBundle(net.fetch as typeof fetch, availableUpdate, app.getPath("temp"));
-      log(`Update ${availableUpdate.version} downloaded to ${zip}; installing into ${installDir}`);
+      const update = availableUpdate;
+      const started = Date.now();
+      let sent = 0;
+      const { file: zip, kind } = await downloadUpdate(net.fetch as typeof fetch, update, app.getVersion(), app.getPath("temp"), {
+        progress: (received, total) => {
+          const now = Date.now();
+          if (now - sent < 250 && received !== total) return;
+          sent = now;
+          const seconds = Math.max((now - started) / 1000, 0.001);
+          window?.webContents.send("launcher:update-progress", { version: update.version, received, total, speed: received / seconds });
+        },
+      });
+      log(`Update ${update.version} (${kind}) downloaded to ${zip} in ${Math.round((Date.now() - started) / 1000)} s; installing into ${installDir}`);
       runAfterExit("Partisans 1941 update", installScript(zip, installDir, stableExeName));
       setTimeout(() => {
         void afterExitStarted.then(() => {
@@ -366,7 +384,7 @@ const commands: Record<string, (value: any) => unknown> = {
           app.exit(0);
         });
       }, 300);
-      return `Версия ${availableUpdate.version} скачана. Лаунчер перезапустится.`;
+      return `Версия ${update.version} скачана. Лаунчер перезапустится.`;
     } catch (failure) {
       installing = false;
       throw failure;

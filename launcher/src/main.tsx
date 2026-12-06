@@ -5,7 +5,22 @@ import { launchBlocker, type Room, type LobbyType } from "../desktop/lobbies.mjs
 import { version } from "../package.json";
 import "./style.css";
 
-type UpdateInfo = { version: string; notes?: string };
+type UpdateInfo = { version: string; notes?: string; size?: number; kind?: "mod" | "full" };
+type UpdateProgress = { version: string; received: number; total: number; speed: number };
+const number = (value: number) => value.toLocaleString("ru-RU", { maximumFractionDigits: 1 });
+/** 70 КБ, 4,2 МБ: sizes for the update button and the download progress. */
+function bytes(value: number) {
+  return value < 1024 * 1024 ? `${number(Math.max(1, Math.ceil(value / 1024)))} КБ` : `${number(value / 1024 / 1024)} МБ`;
+}
+function downloadText(progress: UpdateProgress) {
+  const parts = [progress.total ? `${bytes(progress.received)} из ${bytes(progress.total)}` : bytes(progress.received)];
+  if (progress.speed > 0) parts.push(`${bytes(progress.speed)}/с`);
+  if (progress.total && progress.speed > 0 && progress.received < progress.total) {
+    const seconds = (progress.total - progress.received) / progress.speed;
+    parts.push(seconds < 60 ? `осталось ~${Math.max(1, Math.round(seconds))} с` : `осталось ~${Math.round(seconds / 60)} мин`);
+  }
+  return parts.join(" · ");
+}
 type Theme = "brass" | "red" | "forest" | "steel" | "winter";
 type Settings = { volume: number; language: "ru" | "en"; region: string; zoom: number; updateUrl: string;
   theme: Theme; background: "camp" | "dark" | "custom"; dim: number; motion: boolean; coopMode: CoopMode; discord: string; discordDefault?: string; updateDefault?: string };
@@ -38,7 +53,7 @@ type Api = {
   ready(): Promise<Room>; leave(): Promise<void>; invite(id?: string): Promise<void>;
   onInvite(listener: (code: string) => void): () => void; overlay(): Promise<void>; play(): Promise<string>;
   onLobbyChanged(listener: () => void): () => void; friends(): Promise<Friend[]>;
-  onUpdate(listener: (update: UpdateInfo) => void): () => void; installUpdate(): Promise<string>; onNotice(listener: (text: string) => void): () => void;
+  onUpdate(listener: (update: UpdateInfo) => void): () => void; onUpdateProgress(listener: (progress: UpdateProgress) => void): () => void; installUpdate(): Promise<string>; onNotice(listener: (text: string) => void): () => void;
   logs(): Promise<void>; saveLog(): Promise<void>; settings(value?: Settings): Promise<Settings>;
   updates(): Promise<string>; windowAction(action: "minimize" | "close" | "maximize" | "fullscreen"): Promise<Frame | undefined>;
   onFrame(listener: (frame: Frame) => void): () => void; pickBackground(): Promise<string>; backgroundImage(): Promise<string>;
@@ -76,6 +91,7 @@ function App() {
   const [showOffline, setShowOffline] = useState(false);
   const [events, setEvents] = useState<string[]>([]);
   const [update, setUpdate] = useState<UpdateInfo>();
+  const [download, setDownload] = useState<UpdateProgress>();
   const lastMembers = useRef<{ lobby: string; members: Map<string, string> } | null>(null);
   const polling = useRef(false);
   const readyBefore = useRef(new Map<string, boolean>());
@@ -86,13 +102,14 @@ function App() {
   useEffect(() => {
     api.state().then(value => { setStatus(value); if (value.invite) setIncoming(value.invite); if (value.update) setUpdate(value.update); }).catch(e => setMessage(e.message));
     const stopUpdates = api.onUpdate(setUpdate);
+    const stopProgress = api.onUpdateProgress(setDownload);
     api.settings().then(value => { setSettings({ ...defaultSettings, ...value }); setFrame(value as unknown as Frame); }).catch(() => undefined);
     api.backgroundImage().then(setBackgroundImage).catch(() => undefined);
     const stopFrame = api.onFrame(setFrame);
     const stopInvites = api.onInvite(id => id ? setIncoming(id) : setMessage("Что-то пошло не так. Открой журнал."));
     const stopLobbyUpdates = api.onLobbyChanged(() => { api.lobby().then(setLobby).catch(e => setMessage(clean(e))); });
     const stopNotices = api.onNotice(setMessage);
-    return () => { stopInvites(); stopLobbyUpdates(); stopNotices(); stopUpdates(); stopFrame(); };
+    return () => { stopInvites(); stopLobbyUpdates(); stopNotices(); stopUpdates(); stopProgress(); stopFrame(); };
   }, []);
 
   async function refresh() {
@@ -290,10 +307,16 @@ function App() {
       <button onClick={() => void act("Оверлей", () => api.overlay())}>Steam Overlay <kbd>Shift + Tab</kbd></button>
       <small>{version} · Неофициальный фанатский проект. Не связан с Alter Games и Daedalic Entertainment.</small>
       {update ? <button className="check-updates install-update" disabled={!!operation} title={update.notes}
-        onClick={() => void act("Скачиваем обновление", () => api.installUpdate())}>Обновить до {update.version}</button>
+        onClick={() => void act("Скачиваем обновление", async () => {
+          setDownload(undefined);
+          try { return await api.installUpdate(); } catch (failure) { setDownload(undefined); throw failure; }
+        })}>Обновить до {update.version}{update.size ? ` · ${bytes(update.size)}` : ""}</button>
         : <button className="check-updates" disabled={!!operation} onClick={() => void act("Проверяем обновления", async () => {
           const result = await api.updates(); const fresh = await api.state(); if (fresh.update) setUpdate(fresh.update); return result; })}>Проверить обновления</button>}</footer>
-    {(message || operation) && <div className="toast" role="status">{operation ? <><div className="belt" />{operation}…</> : <>{message}<button aria-label="Закрыть уведомление" onClick={() => setMessage("")}>×</button></>}</div>}
+    {(message || operation) && <div className="toast" role="status">{operation ? download && operation === "Скачиваем обновление"
+      ? <div className="download"><span>Скачиваем обновление {download.version}: {downloadText(download)}</span>
+        <progress value={download.received} max={download.total || undefined} /></div>
+      : <><div className="belt" />{operation}…</> : <>{message}<button aria-label="Закрыть уведомление" onClick={() => setMessage("")}>×</button></>}</div>}
     {status?.error && <div className="overlay"><div className="dialog"><h2>Запустите Steam</h2><p>{status.error}</p>
       <button onClick={() => void act("Подключаем Steam", async () => setStatus(await api.retry()))}>Повторить</button> <button onClick={() => void act("Открываем демо", async () => setStatus(await api.demo()))}>Деморежим</button> <button onClick={() => void act("Журнал", () => api.saveLog())}>Сохранить журнал</button></div></div>}
     {incoming && !status?.error && <div className="overlay"><div className="dialog"><h2>Приглашение в отряд</h2><p>Код лобби {incoming}</p><button disabled={!!operation} onClick={() => void join(incoming)}>Принять</button> <button onClick={() => setIncoming("")}>Отклонить</button></div></div>}
