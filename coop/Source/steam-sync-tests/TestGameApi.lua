@@ -1,0 +1,494 @@
+local script = [===[__EMBEDDED_MOD__]===]
+local files, callbacks, ticks = {}, {}, {}
+local calls = {}
+local positions = { BP_Partisan_Nikitin_C = { X = 1000, Y = 2000, Z = 50 } }
+local actor, statics
+local world = {
+    IsValid = function() return true end,
+    GetAddress = function() return 7 end,
+    GetFullName = function() return "World M1" end,
+}
+local controller = {
+    IsValid = function() return true end,
+    GetFullName = function() return "BP_PartisanController_C M1" end,
+    GetHitResultUnderCursorByChannel = function(_, _, _, hit) hit.ImpactPoint = { X = 5000.4, Y = -300.6, Z = 12 } end,
+}
+local function fighter(name)
+    return {
+        IsValid = function() return true end,
+        GetFullName = function() return name .. " M1:PersistentLevel." .. name end,
+        K2_GetActorLocation = function() return positions[name] or { X = 100, Y = 200, Z = 40 } end,
+        AddNewAction = function(_, queued, action, keys)
+            calls[#calls+1] = { name, queued, action, keys.Location_6_561909B34832DD558DB389AC6602BA9A }
+        end,
+        ClearActionQueue = function() calls[#calls+1] = { name, "clear" } end,
+    }
+end
+actor = fighter("BP_Partisan_Zorin_C")
+controller.SelectedPartisans = { actor }
+package.preload.UEHelpers = function()
+    return { GetWorld = function() return world end, GetPlayerController = function() return controller end,
+        GetGameplayStatics = function() return statics end }
+end
+Key = { H="H", F5="F5", F8="F8", F9="F9", DEL="DEL", F3="F3", F6="F6", F7="F7", I="I", J="J", K="K", L="L", X="X", M="M", RIGHT_MOUSE_BUTTON="RMB",
+    ZERO="0", ONE="1", TWO="2", THREE="3", FOUR="4", FIVE="5", SIX="6" }
+ModifierKey = { CONTROL="Control", SHIFT="Shift", ALT="Alt" }
+RegisterKeyBind = function(key, modifiers, cb)
+    if cb == nil then cb, modifiers = modifiers, {} end
+    local suffix = ""
+    for _, m in ipairs(modifiers) do suffix = suffix .. m end
+    callbacks[key .. suffix] = cb
+end
+ExecuteInGameThread = function(cb) cb() end
+LoopInGameThreadWithDelay = function(_, cb) ticks[#ticks+1] = cb end
+local characters = {}
+FindAllOf = function(name) return name == "Character" and characters or {} end
+local hudText
+local function uobject()
+    local o = { IsValid = function() return true end }
+    setmetatable(o, { __index = function(_, k)
+        if k == "SetText" then return function(_, t) hudText = t end end
+        if k == "IsInViewport" then return function() return true end end
+        return function() end
+    end })
+    return o
+end
+FindFirstOf = function() return uobject() end
+StaticFindObject = function() return uobject() end
+StaticConstructObject = function() return uobject() end
+FName = function(v) return v end
+FText = function(v) return v end
+local hooks = {}
+RegisterHook = function(path, cb) hooks[path] = cb end
+io.open = function(path, mode)
+    if mode == "rb" and files[path] == nil then return end
+    return {
+        read = function(_, n) if n == "*a" or n == "a" then return files[path] end return files[path]:sub(1, n) end,
+        write = function(_, data) files[path] = data; return true end,
+        close = function() return true end,
+    }
+end
+os.rename = function(old, new)
+    if files[old] == nil or files[new] ~= nil then return false end
+    files[new], files[old] = files[old], nil
+    return true
+end
+os.remove = function(path) files[path] = nil; return true end
+
+local function start(role, mode)
+    assert(load(script:gsub("__CONTROL_ROLE__", role):gsub("__CONTROL_DIRECTORY__", "test"):gsub("__COOP_MODE__", mode or "mirror")))()
+end
+local function submit(number, target, action)
+    files["test/incoming.txt"] = string.format("deadbeef %d %d %s", number, target, action)
+    ticks[1]()
+    local receipt = files["test/receipt.txt"]
+    files["test/receipt.txt"] = nil
+    return receipt
+end
+local function reset() calls = {}; ticks = {}; callbacks = {}; files = {}; hooks = {} end
+local zorin, nikitin = actor, fighter("BP_Partisan_Nikitin_C")
+
+-- Host: hand over two fighters, then order them.
+start("Host")
+controller.SelectedPartisans = { zorin, nikitin }
+callbacks.F5()
+ticks[1]()
+assert(files["test/state.txt"] == "1 1:100:200:40 2:1000:2000:50", files["test/state.txt"])
+files["test/presence.txt"] = "1 online joined"
+ticks[1]()
+assert(hudText:find("игроков: 2/2", 1, true) and hudText:find("Другу передано бойцов: 2", 1, true) and hudText:find("Друг подключился", 1, true), hudText)
+files["test/presence.txt"] = "2 offline left"
+ticks[1]()
+assert(hudText:find("игроков: 1/2", 1, true) and hudText:find("Друг вышел из игры", 1, true), hudText)
+assert(submit(1, 1, "E:*") == "deadbeef 1 submitted")
+assert(#calls == 2 and calls[1][2] == false and calls[1][4].X == 600 and calls[2][4].X == 1500)
+assert(submit(2, 1, "MQ:2:5000:-300:12") == "deadbeef 2 submitted")
+assert(#calls == 3 and calls[3][1] == "BP_Partisan_Nikitin_C" and calls[3][2] == true and calls[3][4].X == 5000 and calls[3][4].Y == -300)
+assert(submit(3, 1, "M:1,2:0:0:0") == "deadbeef 3 submitted")
+assert(#calls == 5 and calls[4][4].X == 0 and calls[4][4].Y == 0 and math.abs(calls[5][4].X - 120) < 1e-6)
+assert(submit(4, 1, "X:1") == "deadbeef 4 submitted" and calls[6][1] == "BP_Partisan_Zorin_C" and calls[6][2] == "clear")
+assert(submit(5, 1, "X:5") == "deadbeef 5 unassigned" and #calls == 6)
+assert(submit(6, 1, "M:*:1:2") == "deadbeef 6 error")
+-- Handing over one more fighter starts a new assignment: older orders become stale.
+controller.SelectedPartisans = { fighter("BP_Partisan_Petrov_C") }
+callbacks.F5()
+assert(submit(7, 1, "W:*") == "deadbeef 7 stale" and #calls == 6)
+ticks[1]()
+assert(files["test/state.txt"]:match("^2 1:100:200:40 2:1000:2000:50 3:"))
+-- Taking back a selected fighter keeps the others; with nothing handed over selected, take back all.
+controller.SelectedPartisans = { nikitin }
+callbacks.F6()
+ticks[1]()
+assert(files["test/state.txt"]:match("^3 1:") and not files["test/state.txt"]:find(" 2:"), files["test/state.txt"])
+controller.SelectedPartisans = {}
+callbacks.F6()
+ticks[1]()
+assert(files["test/state.txt"] == "-")
+assert(submit(8, 3, "W:*") == "deadbeef 8 unassigned")
+
+callbacks.F9()
+assert(files["test/Scan-Host.txt"] and files["test/Scan-Host.txt"]:find("Characters by class", 1, true), "scan file missing")
+-- Client: orders go to the newest host assignment, picked fighters and the cursor point.
+reset()
+start("Client")
+callbacks.RMB()
+assert(files["test/outgoing.txt"] == nil)
+files["test/peer-state.txt"] = "Host state cafe 4 1:100:200:40 2:1000:2000:50"
+callbacks.RMB()
+assert(files["test/outgoing.txt"] == "cafe 4 M:*:5000:-301:12", files["test/outgoing.txt"])
+ticks[1]()
+assert(hudText:find("Бойцы хоста у тебя: 2", 1, true) and hudText:find("Хост передал тебе бойцов: 2", 1, true), hudText)
+callbacks["2"]()
+callbacks.RMBShift()
+assert(files["test/outgoing.txt"] == "cafe 4 MQ:2:5000:-301:12")
+callbacks["1"]()
+callbacks.RMB()
+assert(files["test/outgoing.txt"] == "cafe 4 M:1,2:5000:-301:12")
+callbacks["0"]()
+callbacks.DEL()
+assert(files["test/outgoing.txt"] == "cafe 4 X:*")
+files["test/peer-state.txt"] = "Host state cafe -"
+files["test/outgoing.txt"] = nil
+callbacks.DEL()
+assert(files["test/outgoing.txt"] == nil)
+-- World: host snapshot of every character, client applies it to locally simulated copies only.
+local function fakeName(v) return { ToString = function() return v end } end
+local function character(name, role, classChain, x, y, extra)
+    local c = { position = { X = x, Y = y, Z = 0 }, hidden = false, moved = 0, stopped = false, Role = role }
+    local classes = {}
+    for i, cn in ipairs(classChain) do classes[i] = { IsValid = function() return true end, GetFName = function() return fakeName(cn) end,
+        GetFullName = function() return "BlueprintGeneratedClass /Game/Chars/" .. cn:gsub("_C$", "") .. "." .. cn end } end
+    for i, cl in ipairs(classes) do cl.GetSuperStruct = function() return classes[i + 1] end end
+    c.IsValid = function() return true end
+    c.GetFName = function() return fakeName(name) end
+    c.GetFullName = function() return classChain[1] .. " M1:PersistentLevel." .. name end
+    c.GetClass = function() return classes[1] end
+    c.K2_GetActorLocation = function() return { X = c.position.X, Y = c.position.Y, Z = c.position.Z } end
+    c.K2_GetActorRotation = function() return { Pitch = 0, Yaw = 45, Roll = 0 } end
+    c.K2_SetActorLocationAndRotation = function(_, loc) c.position = loc; c.moved = c.moved + 1 end
+    c.SetActorHiddenInGame = function(_, h) c.hidden = h end
+    c.SetActorEnableCollision = function() end
+    c.Controller = { IsValid = function() return true end, StopMovement = function() c.stopped = true end,
+        BrainComponent = { StopLogic = function() c.stopped = true end } }
+    for k, v in pairs(extra or {}) do c[k] = v end
+    return c
+end
+local copies = {}
+local damaged = {}
+statics = {
+    BeginDeferredActorSpawnFromClass = function(_, _, class, transform)
+        local copy = character("Copy_" .. #copies, 3, { "BP_Enemy_C" }, transform.Translation.X, transform.Translation.Y)
+        copy.destroyed = false
+        copy.K2_DestroyActor = function() copy.destroyed = true end
+        copies[#copies + 1] = copy
+        characters[#characters + 1] = copy
+        return copy
+    end,
+    FinishSpawningActor = function() end,
+}
+local function runWorld(n) for _ = 1, n do ticks[#ticks]() end end
+
+-- Host snapshot: map, classes, partisans P, enemies E, everyone else N.
+reset()
+characters = { character("Enemy_1", 3, { "BP_Enemy_C", "BP_Character_C" }, 10, 20, { Health = 100 }),
+    character("BP_Partisan_Zorin_C_1", 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" }, 1, 2),
+    character("Movie_1", 3, { "Core_CinematicCharacter_C" }, 0, 0) }
+start("Host")
+runWorld(6)
+local snapshot = files["test/world.txt"]
+assert(snapshot and snapshot:find("^M ") and snapshot:find("E Enemy_1 10 20 0 45 1 100 BP_Enemy_C", 1, true)
+    and snapshot:find("P BP_Partisan_Zorin_C_1 1 2 0 45 1 -1 BP_Partisan_Zorin_C", 1, true), snapshot)
+assert(snapshot:find("C BP_Enemy_C /Game/Chars/BP_Enemy.BP_Enemy_C", 1, true) and not snapshot:find("Movie_1", 1, true), snapshot)
+characters[1].Health = 0
+runWorld(6)
+assert(files["test/world.txt"]:find("E Enemy_1 10 20 0 45 0 0", 1, true), files["test/world.txt"])
+-- Without a life property, a fall (ragdoll and movement off) counts as dead; Cyrillic travels as %XX.
+reset()
+local ragdoll = character("Dog_4", 3, { "BP_Dog_C" }, 0, 0)
+ragdoll.Mesh = { IsSimulatingPhysics = function() return true end }
+ragdoll.CharacterMovement = { MovementMode = 0 }
+local wobbly = character("Dog_6", 3, { "BP_Dog_\208\161_C" }, 0, 0)
+wobbly.Mesh = { IsSimulatingPhysics = function() return true end }
+wobbly.CharacterMovement = { MovementMode = 1 }
+characters = { ragdoll, wobbly }
+start("Host")
+runWorld(6)
+assert(files["test/world.txt"]:find("N Dog_4 0 0 0 45 0 -1 BP_Dog_C", 1, true), files["test/world.txt"])
+assert(files["test/world.txt"]:find("N Dog_6 0 0 0 45 1 -1 BP_Dog_%D0%A1_C", 1, true), "living ragdoll parts counted as death")
+
+-- Join mode, player 2: the host's world is applied to the joined game.
+reset()
+local enemy = character("Enemy_1", 3, { "BP_Enemy_C" }, 0, 0)
+local ghost = character("Ghost_9", 3, { "BP_Enemy_C" }, 5, 5)
+local replicated = character("Replicated_2", 1, { "BP_Enemy_C" }, 7, 7)
+local walker = character("Walker_5", 3, { "BP_Enemy_C" }, 0, 0)
+walker.Controller.MoveToLocation = function(_, dest) walker.walkTo = dest end
+local zorin2 = character("Zorin_7", 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" }, 0, 0)
+characters = { enemy, ghost, replicated, walker, zorin2 }
+copies = {}
+start("Client", "join")
+files["test/peer-world.txt"] = "C BP_Enemy_C /Game/Chars/BP_Enemy.BP_Enemy_C\nE Enemy_1 500 600 0 90 1 100 BP_Enemy_C\n" ..
+    "E Replicated_2 0 0 0 0 1 -1 BP_Enemy_C\nE Spawned_3 300 300 0 0 1 -1 BP_Enemy_C\nE Walker_5 400 0 0 0 1 -1 BP_Enemy_C"
+runWorld(5)
+assert(enemy.stopped and enemy.moved > 0 and not replicated.stopped and replicated.moved == 0, "apply")
+assert(#copies == 1 and copies[1].position.X == 300 and copies[1].stopped, "missing host character not created")
+assert(walker.walkTo and walker.walkTo.X == 400 and walker.moved == 0, "copy does not walk with its own movement")
+assert(files["test/world.txt"] == nil, "player 2 must not stream a world in join mode")
+files["test/peer-world.txt"] = "P Zorin_7 0 0 0 0 0 -1 BP_Partisan_Zorin_C\nE Enemy_1 500 600 0 90 0 0 BP_Enemy_C\nE Replicated_2 0 0 0 0 1 -1 BP_Enemy_C\nE Walker_5 400 0 0 0 1 -1 BP_Enemy_C"
+runWorld(10)
+assert(enemy.hidden, "dead enemy not hidden")
+assert(not zorin2.hidden and not zorin2.stopped, "partisan killed or stopped on player 2's side")
+assert(copies[1].destroyed and #copies == 1, "copy of a removed host character kept")
+assert(not ghost.hidden and not ghost.stopped, "never-matched local character touched")
+assert(not replicated.hidden, "replicated character touched")
+ticks[1]()
+assert(hudText:find("Мир хоста: 4 персонажей", 1, true) and hudText:find("движок 1", 1, true), hudText)
+
+-- Mirror mode, player 2: own squad stays its own, the host's squad appears as a copy, enemies follow the host.
+reset()
+local myZorin = character("BP_Partisan_Zorin_C_9", 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" }, 0, 0)
+local nearEnemy = character("Enemy_A_77", 3, { "BP_Enemy_C" }, 700, 800)
+local extraEnemy = character("Enemy_X", 3, { "BP_Enemy_C" }, 9000, 9000)
+local villager = character("Npc_1", 3, { "BP_NPC_C" }, 0, 0)
+local senses = 0
+nearEnemy.Comp_EnemyTargetDetector = { IsValid = function() return true end, SetComponentTickEnabled = function() end,
+    Deactivate = function() senses = senses + 1 end }
+characters = { myZorin, nearEnemy, extraEnemy, villager }
+copies = {}
+start("Client", "mirror")
+local hostWorld = "M ?\nC BP_Partisan_Zorin_C /Game/Chars/BP_Partisan_Zorin.BP_Partisan_Zorin_C\nC BP_Enemy_C /Game/Chars/BP_Enemy.BP_Enemy_C\n" ..
+    "P Host_Zorin 100 100 0 0 1 -1 BP_Partisan_Zorin_C\nE Enemy_1 500 600 0 90 1 -1 BP_Enemy_C\nN Npc_1 0 0 0 0 1 -1 BP_NPC_C"
+files["test/peer-world.txt"] = hostWorld
+runWorld(60)
+assert(#copies == 1 and copies[1].position.X == 100, "host squad not shown as a copy")
+assert(not myZorin.stopped and myZorin.moved == 0 and not myZorin.hidden, "own Zorin touched")
+assert(nearEnemy.stopped and nearEnemy.moved > 0 and not nearEnemy.hidden, "local enemy not bound to the nearest host enemy")
+assert(extraEnemy.hidden and extraEnemy.stopped, "extra local enemy not hidden")
+assert(not villager.stopped and not villager.hidden, "quest NPC touched in mirror mode")
+assert(senses >= 1, "senses of the copied enemy not switched off")
+-- The enemy's AI controller appears later and its behaviour tree keeps restarting: it is stopped every time,
+-- forgets its target, and after three restarts loses the controller.
+local brain = { stops = 0, running = true }
+local cleared = {}
+local lateController = { IsValid = function() return true end, GetAddress = function() return 501 end,
+    StopMovement = function() end, SetActorTickEnabled = function(_, on) brain.tick = on end,
+    BrainComponent = { IsRunning = function() return brain.running end, StopLogic = function() brain.stops = brain.stops + 1 end },
+    Blackboard = { IsValid = function() return true end, ClearValue = function(_, key) cleared[key] = (cleared[key] or 0) + 1 end },
+    UnPossess = function() brain.unpossessed = true end, K2_DestroyActor = function() brain.destroyed = true end }
+nearEnemy.Controller = lateController
+runWorld(12)
+assert(brain.stops >= 1 and brain.tick == false and cleared.TargetActor and cleared.SuspiciousTarget, "late AI controller not stopped")
+assert(not brain.destroyed, "controller removed too early")
+runWorld(40)
+assert(brain.destroyed and brain.unpossessed, "a controller that keeps restarting was not removed")
+-- The host's enemies hit the copy of our Zorin there: the damage reaches our real Zorin.
+statics.ApplyPointDamage = function(_, target, amount) damaged[#damaged + 1] = { target, amount } end
+files["test/peer-world.txt"] = hostWorld .. "\nH 3 BP_Partisan_Zorin_C_9 25.0"
+runWorld(10)
+assert(#damaged == 1 and damaged[1][1] == myZorin and damaged[1][2] == 25, "hit from the host not applied once")
+damaged = {}
+local mine = files["test/world.txt"]
+assert(mine and mine:find("P BP_Partisan_Zorin_C_9 ", 1, true) and not mine:find("\nE ") and not mine:find("Copy_0", 1, true), mine)
+-- Player 2 kills its copy of a host enemy: the kill goes to the host until the host reports it dead.
+hooks["/Game/BluePrints/CoreClasses/Character/BP_Enemy.BP_Enemy_C:Death"]({ get = function() return nearEnemy end })
+runWorld(12)
+assert(files["test/world.txt"]:find("K Enemy_1", 1, true), files["test/world.txt"])
+files["test/peer-world.txt"] = hostWorld:gsub("E Enemy_1 500 600 0 90 1", "E Enemy_1 500 600 0 90 0")
+runWorld(12)
+assert(not files["test/world.txt"]:find("K Enemy_1", 1, true), "kill kept after the host confirmed it")
+ticks[1]()
+assert(hudText:find("Отряд хоста в твоей игре: 1", 1, true) and hudText:find("Враги хоста: 1", 1, true), hudText)
+-- The same mission loaded again: new characters reuse the old names and are matched again, not duplicated.
+local copiesBefore = #copies
+local reloadedEnemy = character("Enemy_A_77", 3, { "BP_Enemy_C" }, 650, 820)
+local reloadedZorin = character("BP_Partisan_Zorin_C_9", 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" }, 0, 0)
+characters = { reloadedZorin, reloadedEnemy }
+world.GetAddress = function() return 8 end
+for _, c in ipairs(copies) do c.IsValid = function() return false end end
+files["test/peer-world.txt"] = hostWorld
+runWorld(30)
+world.GetAddress = function() return 7 end
+assert(reloadedEnemy.stopped and reloadedEnemy.moved > 0 and not reloadedEnemy.hidden, "enemy not matched again after a reload")
+assert(#copies == copiesBefore + 1, "after a reload enemies were duplicated instead of matched: " .. (#copies - copiesBefore))
+assert(not reloadedZorin.stopped and reloadedZorin.moved == 0, "own Zorin touched after a reload")
+nearEnemy = reloadedEnemy
+-- A different mission on the host: the copy goes away and the HUD says so.
+files["test/peer-world.txt"] = "M /Game/GameMap/1_Main/M2.M2\nP Host_Zorin 100 100 0 0 1 -1 BP_Partisan_Zorin_C"
+runWorld(10)
+assert(copies[#copies].destroyed, "copy kept for a different mission")
+ticks[1]()
+assert(hudText:find("другая миссия (M2", 1, true), hudText)
+
+-- Mirror mode, host: player 2's squad appears as a copy, player 2's kills are applied with the game's damage.
+reset()
+local hostEnemy = character("Enemy_H", 3, { "BP_Enemy_C" }, 0, 0)
+characters = { hostEnemy, character("BP_Partisan_Zorin_C_1", 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" }, 1, 2) }
+copies = {}
+statics.ApplyPointDamage = function(_, target, amount) damaged[#damaged + 1] = { target, amount } end
+start("Host", "mirror")
+files["test/peer-world.txt"] = "M ?\nC BP_Partisan_Zorin_C /Game/Chars/BP_Partisan_Zorin.BP_Partisan_Zorin_C\nP Cl_Zorin 50 50 0 0 1 -1 BP_Partisan_Zorin_C\nK Enemy_H"
+runWorld(40)
+assert(#copies == 1 and copies[1].position.X == 50, "player 2's squad not shown on the host")
+assert(#damaged == 1 and damaged[1][1] == hostEnemy and damaged[1][2] >= 1000, "player 2's kill not applied once")
+assert(hostEnemy.hidden and hostEnemy.stopped, "an enemy that survived the damage was not dropped")
+hooks["/Game/BluePrints/CoreClasses/Character/BP_Partisan.BP_Partisan_C:ReceivePointDamage"]({ get = function() return copies[1] end }, { get = function() return 25 end })
+runWorld(6)
+assert(files["test/world.txt"]:find("H 1 Cl_Zorin 25.0", 1, true), files["test/world.txt"])
+assert(not files["test/world.txt"]:find("Copy_0", 1, true), "the copy of player 2's squad was sent back")
+ticks[1]()
+assert(hudText:find("Отряд друга в твоей игре: 1", 1, true), hudText)
+-- Who the host's enemies are after: a change is logged, and a copy of player 2's fighter is named as such.
+local logged = {}
+local realPrint = print
+print = function(text) logged[#logged + 1] = text end
+local function keyType(name) return { GetClass = function() return { GetFName = function() return fakeName(name) end } end } end
+local keys = { { EntryName = fakeName("TargetActor"), KeyType = keyType("BlackboardKeyType_Object") },
+    { EntryName = fakeName("IsAlert"), KeyType = keyType("BlackboardKeyType_Bool") } }
+local shooter = character("Enemy_S", 3, { "BP_Enemy_C" }, 10, 10)
+shooter.CurrentTarget = copies[1]
+shooter.Controller.GetFocusActor = function() return copies[1] end
+shooter.Controller.Blackboard = { IsValid = function() return true end,
+    BlackboardAsset = { IsValid = function() return true end, GetAddress = function() return 99 end,
+        GetFullName = function() return "BlackboardData /Game/AI/BB_Enemy.BB_Enemy" end,
+        Keys = { ForEach = function(_, cb) for i, k in ipairs(keys) do cb(i, { get = function() return k end }) end end } },
+    GetValueAsObject = function(_, id) if id == "TargetActor" then return copies[1] end end,
+    GetValueAsBool = function() return true end }
+characters[#characters + 1] = shooter
+runWorld(60)
+local targetLine
+for _, line in ipairs(logged) do if line:find("Target: Enemy_S", 1, true) then targetLine = line end end
+assert(targetLine and targetLine:find("target=Copy_0 (copy of the other player's Cl_Zorin)", 1, true)
+    and targetLine:find("focus=Copy_0", 1, true) and targetLine:find("TargetActor=Copy_0", 1, true), tostring(targetLine))
+local count = 0
+for _, line in ipairs(logged) do if line:find("Target: Enemy_S", 1, true) then count = count + 1 end end
+assert(count == 1, "an unchanged target was logged again")
+-- The scan: arrays and maps are read (size and first elements), the combat section lists who is after whom.
+local function fakeArray(items)
+    return setmetatable({ GetArrayNum = function() return #items end }, { __index = function(_, i) return items[i] end })
+end
+local stateClass = { IsValid = function() return true end, GetFName = function() return fakeName("Partisans_GameState_C") end,
+    GetFullName = function() return "BlueprintGeneratedClass /Game/GS.Partisans_GameState_C" end,
+    GetSuperStruct = function() return nil end,
+    ForEachProperty = function(_, cb)
+        for _, p in ipairs({ { "QuestKeepers", "ArrayProperty" }, { "SearchTeamMap", "MapProperty" }, { "IsAlertInProgress", "BoolProperty" } }) do
+            cb({ GetFName = function() return fakeName(p[1]) end,
+                GetClass = function() return { GetFName = function() return fakeName(p[2]) end } end })
+        end
+    end }
+local gameState = { IsValid = function() return true end, GetFullName = function() return "Partisans_GameState_C M1:PersistentLevel.GS" end,
+    GetClass = function() return stateClass end, IsAlertInProgress = false,
+    QuestKeepers = fakeArray({ { IsValid = function() return true end, GetFName = function() return fakeName("Keeper_1") end } }),
+    SearchTeamMap = { ForEach = function(_, cb) cb({ get = function() return "TeamA" end }, { get = function() return 3 end }) end } }
+local findAll = FindAllOf
+FindAllOf = function(name) if name == "GameStateBase" then return { gameState } end return findAll(name) end
+callbacks.F9()
+FindAllOf = findAll
+print = realPrint
+local scanText = files["test/Scan-Host.txt"]
+assert(scanText:find("QuestKeepers [ArrayProperty] = 1 [Keeper_1]", 1, true), scanText)
+assert(scanText:find("SearchTeamMap [MapProperty] = 1 {TeamA=3}", 1, true), scanText)
+assert(scanText:find("IsAlertInProgress [BoolProperty] = false", 1, true), scanText)
+assert(scanText:find("E Enemy_S type=nil hidden=nil target=Copy_0 focus=Copy_0 TargetActor=Copy_0", 1, true), scanText)
+assert(scanText:find("P BP_Partisan_Zorin_C_1  controller=? player=?", 1, true), scanText)
+-- Mirror mode, shared state: damage to enemies both ways, the host's alert and restarts, Articy variables.
+reset()
+local fakeNow = 5000
+local realTime = os.time
+os.time = function() return fakeNow end
+local alertCalls = {}
+local myState = { IsValid = function() return true end, IsAlertInProgress = false,
+    CallAlertStarted = function(_, value) alertCalls[#alertCalls + 1] = value or "none" end }
+local findFirst = FindFirstOf
+FindFirstOf = function(name) if name == "Partisans_GameState_C" then return myState end return findFirst(name) end
+local function articyClass(name, props)
+    return { IsValid = function() return true end, GetFName = function() return fakeName(name) end,
+        ForEachProperty = function(_, cb) for _, p in ipairs(props or {}) do cb({ GetFName = function() return fakeName(p) end }) end end }
+end
+local talked = { IsValid = function() return true end, Value = false, GetClass = function() return articyClass("ArticyBool") end }
+local counter = { IsValid = function() return true end, Value = 0, GetClass = function() return articyClass("ArticyInt") end }
+local questVars = { IsValid = function() return true end, TalkedToX = talked, Count = counter,
+    GetClass = function() return articyClass("QuestVars", { "TalkedToX", "Count" }) end }
+local setCalls = {}
+local globals = { IsValid = function() return true end, Quest = questVars,
+    GetFullName = function() return "PartisansGlobalVariables /Engine/Transient.GV" end,
+    GetClass = function() return articyClass("PartisansGlobalVariables", { "Quest" }) end,
+    SetBoolVariable = function(_, name, value) setCalls[#setCalls + 1] = name.FullName; if name.Namespace then talked.Value = value end end,
+    SetIntVariable = function(_, name, value) setCalls[#setCalls + 1] = name.FullName; if name.Namespace then counter.Value = value end end }
+local findAllBefore = FindAllOf
+FindAllOf = function(name) if name == "ArticyGlobalVariables" then return { globals } end return findAllBefore(name) end
+local enemyDamageHook = "/Game/BluePrints/CoreClasses/Character/BP_Enemy.BP_Enemy_C:ReceivePointDamage"
+local puppet = character("Enemy_P", 3, { "BP_Enemy_C" }, 100, 100)
+characters = { puppet, character("BP_Partisan_Zorin_C_3", 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" }, 0, 0) }
+copies = {}
+damaged = {}
+statics.ApplyPointDamage = function(_, target, amount)
+    damaged[#damaged + 1] = { target, amount }
+    if hooks[enemyDamageHook] then hooks[enemyDamageHook]({ get = function() return target end }, { get = function() return amount end }) end
+end
+local opened = {}
+statics.OpenLevel = function(_, _, level) opened[#opened + 1] = level end
+start("Client", "mirror")
+local base = "M ?\nC BP_Enemy_C /Game/Chars/BP_Enemy.BP_Enemy_C\nE Enemy_P 100 100 0 0 1 -1 BP_Enemy_C\nS 77 1\nA 0 0 -"
+files["test/peer-world.txt"] = base
+runWorld(45)
+-- Player 2 shoots its puppet of the host's enemy: the hit goes to the host under the host's name.
+hooks[enemyDamageHook]({ get = function() return puppet end }, { get = function() return 30 end })
+runWorld(6)
+assert(files["test/world.txt"]:find("D 1 Enemy_P 30.0", 1, true), files["test/world.txt"])
+-- The host's hit on that enemy is applied here once and not sent back.
+files["test/peer-world.txt"] = base .. "\nD 4 Enemy_P 12.0"
+runWorld(12)
+assert(#damaged == 1 and damaged[1][1] == puppet and damaged[1][2] == 12, "host damage not applied once")
+assert(not files["test/world.txt"]:find("Enemy_P 12.0", 1, true), "remote damage was echoed back")
+-- The host's alert starts here once; a restart of the host's mission restarts it here.
+files["test/peer-world.txt"] = base:gsub("A 0 0 %-", "A 1 1 -")
+runWorld(12)
+assert(#alertCalls == 1, "host alert not started here once: " .. #alertCalls)
+files["test/peer-world.txt"] = base:gsub("S 77 1", "S 77 2")
+runWorld(12)
+assert(#opened == 1, "host restart not followed")
+-- Articy: after the quiet start a local change is sent; the host's values are applied, but not over our fresh change.
+fakeNow = fakeNow + 20
+runWorld(25)
+talked.Value = true
+runWorld(25)
+assert(files["test/world.txt"]:find("G 1 Quest.TalkedToX 1", 1, true), files["test/world.txt"])
+files["test/peer-world.txt"] = base .. "\nG 0 Quest.Count 5\nG 0 Quest.TalkedToX 0"
+runWorld(12)
+assert(counter.Value == 5 and setCalls[#setCalls] == "Quest.Count", "host Articy value not applied")
+assert(talked.Value == true, "host state undid our fresh change")
+assert(not files["test/world.txt"]:find("Quest.Count", 1, true), "applied Articy value was sent back")
+
+-- Host side: its enemies' damage and alert go out, player 2's hits land on the real enemy.
+reset()
+copies = {}
+damaged = {}
+local realEnemy = character("Enemy_H2", 3, { "BP_Enemy_C" }, 0, 0)
+characters = { realEnemy }
+statics.ApplyPointDamage = function(_, target, amount)
+    damaged[#damaged + 1] = { target, amount }
+    if hooks[enemyDamageHook] then hooks[enemyDamageHook]({ get = function() return target end }, { get = function() return amount end }) end
+end
+myState.IsAlertInProgress = false
+start("Host", "mirror")
+files["test/peer-world.txt"] = "M ?\nS 88 1"
+runWorld(25)
+hooks[enemyDamageHook]({ get = function() return realEnemy end }, { get = function() return 20 end })
+myState.IsAlertInProgress = true
+hooks["/Game/BluePrints/GameModes/Partisans/GameStates/Partisans_GameState.Partisans_GameState_C:CallAlertStarted"]({ get = function() return myState end }, { get = function() return realEnemy end })
+runWorld(6)
+assert(files["test/world.txt"]:find("D 1 Enemy_H2 20.0", 1, true) and files["test/world.txt"]:find("A 1 1 o:Enemy_H2", 1, true), files["test/world.txt"])
+files["test/peer-world.txt"] = "M ?\nS 88 1\nD 3 Enemy_H2 7.0"
+runWorld(12)
+assert(#damaged == 1 and damaged[1][1] == realEnemy and damaged[1][2] == 7, "player 2's hit not applied on the host")
+assert(not files["test/world.txt"]:find("Enemy_H2 7.0", 1, true), "player 2's hit was echoed back")
+-- The host reloads the mission while player 2's last hit is still listed: it does not land on the fresh enemy.
+local freshEnemy = character("Enemy_H2", 3, { "BP_Enemy_C" }, 0, 0)
+characters = { freshEnemy }
+world.GetAddress = function() return 9 end
+runWorld(12)
+world.GetAddress = function() return 7 end
+assert(#damaged == 1, "an old hit landed again after a reload")
+assert(files["test/world.txt"]:find("S %d+ 2"), "the reload is not announced as a new world: " .. files["test/world.txt"])
+os.time, FindFirstOf, FindAllOf = realTime, findFirst, findAllBefore
+print("PASS Lua game API boundary: hand over several fighters, point and step orders, groups, stale and released assignments, client keys")

@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <NuGetAudit>false</NuGetAudit>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../steam-fighter/Bridge/ControlLink.cs" Link="ControlLink.cs" />
+    <Compile Include="../steam-fighter/Bridge/PeerPresence.cs" Link="PeerPresence.cs" />
+    <Compile Include="../steam-fighter/Bridge/WorldStream.cs" Link="WorldStream.cs" />
+  </ItemGroup>
+</Project>

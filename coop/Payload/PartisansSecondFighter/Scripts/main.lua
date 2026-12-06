@@ -1,0 +1,2106 @@
+-- Partisans 1941 co-op: the host hands fighters over to player 2, player 2 gives them orders.
+-- The host's game stays authoritative: every order is executed on the host through the fighter's own
+-- AddNewAction / ClearActionQueue, and the host sends the fighters' positions back to player 2.
+local helpers = require("UEHelpers")
+local role = "__CONTROL_ROLE__"
+local mailbox = "__CONTROL_DIRECTORY__"
+local maxSlots = 6
+local stepLength = 500
+local steps = { N = { 0, -stepLength }, S = { 0, stepLength }, W = { -stepLength, 0 }, E = { stepLength, 0 } }
+local moveLocation = "Location_6_561909B34832DD558DB389AC6602BA9A"
+local doubleClick = "WasDoubleClick_13_E72EEE144E1DEBEE7660B5A08D858B67"
+local paths = {
+    incoming = mailbox .. "/incoming.txt",
+    outgoing = mailbox .. "/outgoing.txt",
+    state = mailbox .. "/state.txt",
+    receipt = mailbox .. "/receipt.txt",
+    peerState = mailbox .. "/peer-state.txt",
+    presence = mailbox .. "/presence.txt",
+    world = mailbox .. "/world.txt",
+    peerWorld = mailbox .. "/peer-world.txt",
+}
+
+local function log(message)
+    print("[PartisansSecondFighter] " .. message .. "\n")
+end
+
+-- Controls. Change the keys here if they clash with something. Each entry: key name and optional
+-- modifiers ("SHIFT", "CONTROL", "ALT"). Key names: https://docs.ue4ss.com/lua-api/table-definitions/key.html
+local controls = {
+    -- host
+    handOver   = { "F5" },                         -- hand the selected fighters to player 2
+    takeBack   = { "F6" },                         -- take back the selected fighters (nothing selected: all)
+    -- player 2
+    move       = { "RIGHT_MOUSE_BUTTON" },         -- go to the point under the cursor
+    addToRoute = { "RIGHT_MOUSE_BUTTON", "SHIFT" },-- add the point to the route
+    stop       = { "DEL" },                        -- stop and clear the route
+    pickAll    = { "ZERO" },                       -- orders go to all handed-over fighters
+    pick       = { "ONE", "TWO", "THREE", "FOUR", "FIVE", "SIX" }, -- pick or unpick fighter 1..6
+    -- both
+    hud        = { "F8" },                         -- show or hide the co-op panel
+    scan       = { "F9" },                         -- write the enemy/objective scan file
+}
+
+-- What the two games share in mirror mode besides positions and deaths. Set a line to false if it causes trouble.
+local share = {
+    enemyDamage = true,   -- damage to enemies, both ways (a hit in one game hits the same enemy in the other)
+    alert       = true,   -- an alert in the host's game starts in player 2's game too
+    articy      = true,   -- Articy global variables (dialogue, quest and tutorial flags): kept equal, host first
+    questLog    = true,   -- log every call of the quest keepers' functions (to sync quests in the next step)
+    restart     = true,   -- when the host restarts the mission, player 2's game restarts it too
+}
+
+local function bind(key, callback, shift)
+    if key == nil then return end
+    local modifiers = {}
+    if type(shift) == "table" then modifiers = shift elseif shift then modifiers = { ModifierKey.SHIFT } end
+    local register = #modifiers == 0 and function(k, _, cb) return RegisterKeyBind(k, cb) end or RegisterKeyBind
+    local ok, err = pcall(register, key, modifiers, function()
+        ExecuteInGameThread(function()
+            local done, failure = pcall(callback)
+            if not done then log(tostring(failure)) end
+        end)
+    end)
+    if not ok then log("Key bind failed: " .. tostring(err)) end
+end
+
+local function read(path)
+    local file = io.open(path, "rb")
+    local value = file and file:read(256)
+    if file then file:close() end
+    return value
+end
+
+local function write(path, value, replace)
+    local temporary = path .. ".tmp"
+    local file = assert(io.open(temporary, "wb"))
+    assert(file:write(value))
+    assert(file:close())
+    if replace then os.remove(path) end
+    local ok = os.rename(temporary, path)
+    if not ok then os.remove(temporary) end
+    return ok
+end
+
+local function partisanController()
+    local world = helpers.GetWorld()
+    local controller = helpers.GetPlayerController()
+    if not world or not world:IsValid() or not controller or not controller:IsValid()
+        or not controller:GetFullName():find("BP_PartisanController_C", 1, true) then
+        return nil, world
+    end
+    return controller, world
+end
+
+local function parseSlots(text)
+    if text == "*" then return nil end
+    local list = {}
+    for slot in text:gmatch("%d") do list[#list + 1] = tonumber(slot) end
+    return list
+end
+
+-- ---------------------------------------------------------------- host --
+local assignment = { generation = 0, fighters = {}, world = nil }
+
+local function assignedCount()
+    local count = 0
+    for _ in pairs(assignment.fighters) do count = count + 1 end
+    return count
+end
+
+local function validateAssignment()
+    if assignedCount() == 0 then return end
+    local world = helpers.GetWorld()
+    if not world or not world:IsValid() or world:GetAddress() ~= assignment.world then
+        assignment.fighters = {}
+        assignment.generation = assignment.generation + 1
+        log("Fighters released after map change.")
+        return
+    end
+    for slot, fighter in pairs(assignment.fighters) do
+        if not fighter.actor:IsValid() then
+            assignment.fighters[slot] = nil
+            log("Fighter " .. slot .. " (" .. fighter.name .. ") is no longer available.")
+        end
+    end
+end
+
+local function handOverSelected()
+    local controller, world = partisanController()
+    if not controller then error("Open a mission and select the fighters to hand over") end
+    local selection = controller.SelectedPartisans
+    if #selection == 0 then error("Select one or more fighters first") end
+    validateAssignment()
+    if assignedCount() == 0 then assignment.world = world:GetAddress() end
+    local added = 0
+    for index = 1, #selection do
+        local actor = selection[index]
+        if actor and actor:IsValid() then
+            local name = actor:GetFullName()
+            local known = false
+            for _, fighter in pairs(assignment.fighters) do
+                if fighter.name == name then known = true end
+            end
+            if not known then
+                local free
+                for slot = 1, maxSlots do
+                    if not free and not assignment.fighters[slot] then free = slot end
+                end
+                if not free then
+                    log("Player 2 already has " .. maxSlots .. " fighters.")
+                    break
+                end
+                assignment.fighters[free] = { actor = actor, name = name }
+                added = added + 1
+                log("Fighter " .. free .. " handed to player 2: " .. name)
+            end
+        end
+    end
+    if added > 0 then assignment.generation = assignment.generation + 1 end
+    log("Player 2 now controls " .. assignedCount() .. " fighter(s), assignment " .. assignment.generation)
+end
+
+local function releaseFighters()
+    local controller = partisanController()
+    local selection = controller and controller.SelectedPartisans or {}
+    local released = 0
+    -- With handed-over fighters selected, take back only those; otherwise take back everyone.
+    for index = 1, #selection do
+        local actor = selection[index]
+        local name = actor and actor:IsValid() and actor:GetFullName()
+        for slot, fighter in pairs(assignment.fighters) do
+            if fighter.name == name then
+                assignment.fighters[slot] = nil
+                released = released + 1
+            end
+        end
+    end
+    if released == 0 then
+        released = assignedCount()
+        assignment.fighters = {}
+    end
+    if released > 0 then assignment.generation = assignment.generation + 1 end
+    log("Took back " .. released .. " fighter(s). Player 2 keeps " .. assignedCount() .. ".")
+end
+
+local function targets(slots)
+    local list = {}
+    for slot = 1, maxSlots do
+        local wanted = slots == nil
+        if slots then
+            for _, value in ipairs(slots) do
+                if value == slot then wanted = true end
+            end
+        end
+        if wanted and assignment.fighters[slot] then list[#list + 1] = assignment.fighters[slot].actor end
+    end
+    return list
+end
+
+local function moveTo(actor, queued, x, y, z)
+    actor:AddNewAction(queued, 1, { [moveLocation] = { X = x, Y = y, Z = z }, [doubleClick] = false }, false, 0)
+end
+
+local function apply(target, command)
+    validateAssignment()
+    if assignedCount() == 0 then return "unassigned" end
+    if target ~= tostring(assignment.generation) then return "stale" end
+    local kind, slotText, rest = command:match("^(%u+):([%d,%*]+):?(.*)$")
+    if not kind then return "error" end
+    local actors = targets(parseSlots(slotText))
+    if #actors == 0 then return "unassigned" end
+    if kind == "X" then
+        for _, actor in ipairs(actors) do actor:ClearActionQueue() end
+    elseif kind == "M" or kind == "MQ" then
+        local x, y, z = rest:match("^(%-?%d+):(%-?%d+):(%-?%d+)$")
+        if not x then return "error" end
+        x, y, z = tonumber(x), tonumber(y), tonumber(z)
+        -- Spread a group around the point so the fighters do not all stand in one spot.
+        for index, actor in ipairs(actors) do
+            local ring = index == 1 and 0 or 120
+            local angle = (index - 2) * (2 * math.pi / math.max(#actors - 1, 1))
+            moveTo(actor, kind == "MQ", x + ring * math.cos(angle), y + ring * math.sin(angle), z)
+        end
+    else
+        local queued = #kind == 2 and kind:sub(1, 1) == "Q"
+        local delta = steps[kind:sub(-1)]
+        if not delta then return "error" end
+        for _, actor in ipairs(actors) do
+            local location = actor:K2_GetActorLocation()
+            moveTo(actor, queued, location.X + delta[1], location.Y + delta[2], location.Z)
+        end
+    end
+    return "submitted"
+end
+
+local lastState
+local pendingReceipt
+local function hostTick()
+    validateAssignment()
+    local state = "-"
+    if assignedCount() > 0 then
+        local parts = { tostring(assignment.generation) }
+        for slot = 1, maxSlots do
+            local fighter = assignment.fighters[slot]
+            if fighter then
+                local position = fighter.actor:K2_GetActorLocation()
+                parts[#parts + 1] = string.format("%d:%d:%d:%d", slot,
+                    math.floor(position.X + 0.5), math.floor(position.Y + 0.5), math.floor(position.Z + 0.5))
+            end
+        end
+        state = table.concat(parts, " ")
+    end
+    if state ~= lastState and write(paths.state, state, true) then lastState = state end
+
+    if pendingReceipt then
+        if write(paths.receipt, pendingReceipt, false) then pendingReceipt = nil end
+        return
+    end
+    local claimed = paths.incoming .. ".reading"
+    if not os.rename(paths.incoming, claimed) then return end
+    local message = read(claimed)
+    os.remove(claimed)
+    if not message then return end
+    local client, serial, target, command = message:match("^(%x+) (%d+) (%d+) (%S+)$")
+    if not client then return end
+    local ok, result = pcall(apply, target, command)
+    if not ok then log(tostring(result)); result = "error" end
+    pendingReceipt = client .. " " .. serial .. " " .. result
+    if write(paths.receipt, pendingReceipt, false) then pendingReceipt = nil end
+    log(string.format("Command %s assignment %s %s: %s", serial, target, command, result))
+end
+
+-- -------------------------------------------------------------- client --
+local chosen = {}   -- slots player 2 is ordering right now; empty = all handed-over fighters
+
+local function hostState()
+    local text = read(paths.peerState)
+    if not text then return nil end
+    local hostId, generation, rest = text:match("^Host state (%x+) (%d+) ?(.*)$")
+    if not hostId then return nil end
+    local fighters = {}
+    for slot, x, y, z in rest:gmatch("([1-6]):(%-?%d+):(%-?%d+):(%-?%d+)") do
+        fighters[tonumber(slot)] = { X = tonumber(x), Y = tonumber(y), Z = tonumber(z) }
+    end
+    return { host = hostId, generation = generation, fighters = fighters }
+end
+
+local function slotText()
+    local list = {}
+    for slot = 1, maxSlots do
+        if chosen[slot] then list[#list + 1] = tostring(slot) end
+    end
+    return #list == 0 and "*" or table.concat(list, ",")
+end
+
+local function inMission()
+    local world = helpers.GetWorld()
+    return world and world:IsValid() and not world:GetFullName():find("/Game/GameMap/Menu/MenuLvl", 1, true)
+end
+
+local function send(command)
+    if not inMission() then error("Join the mission before giving orders") end
+    local state = hostState()
+    if not state then error("Waiting for the host to hand over fighters") end
+    -- The newest order replaces one that the bridge has not picked up yet.
+    write(paths.outgoing, state.host .. " " .. state.generation .. " " .. command, true)
+    log("Order " .. command)
+end
+
+local function cursorPoint()
+    local controller = helpers.GetPlayerController()
+    if not controller or not controller:IsValid() then error("No player controller") end
+    local hit = {}
+    controller:GetHitResultUnderCursorByChannel(0, false, hit)
+    local point = hit.ImpactPoint or hit.Location
+    if point then
+        local x, y, z = point.X, point.Y, point.Z
+        if x and (x ~= 0 or y ~= 0 or z ~= 0) then return x, y, z end
+    end
+    return nil
+end
+
+local quietAt = {}
+local function quiet(key, message) -- the same hint at most once per 10 s
+    if os.time() - (quietAt[key] or 0) >= 10 then quietAt[key] = os.time(); log(message) end
+end
+
+local function moveToCursor(queued)
+    -- Right click also works in menus and before the host hands over fighters: stay silent there.
+    if not inMission() then return end
+    if not hostState() then return quiet("wait", "Right click ignored: the host has not handed over fighters yet") end
+    local x, y, z = cursorPoint()
+    if not x then return quiet("cursor", "Right click ignored: nothing under the cursor") end
+    send(string.format("%s:%s:%d:%d:%d", queued and "MQ" or "M", slotText(),
+        math.floor(x + 0.5), math.floor(y + 0.5), math.floor(z + 0.5)))
+end
+
+local function toggle(slot)
+    chosen[slot] = not chosen[slot] or nil
+    log("Player 2 orders fighters: " .. slotText())
+end
+
+
+local function inMissionWorld()
+    local world = helpers.GetWorld()
+    return world and world:IsValid() and not world:GetFullName():find("/Game/GameMap/Menu/MenuLvl", 1, true)
+end
+
+-- ---------------------------------------------------------------- world --
+-- Two ways to play together (chosen in the launcher):
+--  * "mirror" (default): each player runs their own game of the same mission, with their own living squad,
+--    quests and hints. The host is the authority over enemies: player 2's enemies follow the host's (AI off,
+--    same positions, killed when the host's die), and a kill made by player 2 is sent to the host. Each
+--    player's squad is shown in the other game as a copy, so both Zorins are visible to both players.
+--  * "join": player 2 joins the host's game through the engine. The host's world is copied to player 2.
+-- Every ~300 ms each side writes world.txt; the bridge streams it, the other side reads peer-world.txt.
+-- Lines: "M <map>", "C <class> <class path>", "<kind> <name> x y z yaw alive hp <class>" with kind
+-- P = partisan, E = enemy, N = anyone else, and "K <name>" = player 2 killed this enemy of the host.
+local coopMode = "__COOP_MODE__"
+if coopMode ~= "join" then coopMode = "mirror" end
+local ROLE_AUTHORITY = 3
+local lifeProbe = {}      -- class name -> { name = property, kind = "dead" | "alive" | "health" } or false
+local classChains = {}    -- class name -> { [ancestor class name] = true }
+local lifeCandidates = {
+    { "bIsDead", "dead" }, { "IsDead", "dead" }, { "bDead", "dead" }, { "Dead", "dead" }, { "isDead", "dead" },
+    { "bIsAlive", "alive" }, { "IsAlive", "alive" }, { "Alive", "alive" }, { "bAlive", "alive" },
+    { "Health", "health" }, { "CurrentHealth", "health" }, { "HP", "health" }, { "HitPoints", "health" },
+}
+
+local function className(actor)
+    local ok, name = pcall(function() return actor:GetClass():GetFName():ToString() end)
+    return ok and name or "?"
+end
+
+local function chainOf(actor)
+    local name = className(actor)
+    local chain = classChains[name]
+    if not chain then
+        chain = {}
+        pcall(function()
+            local class = actor:GetClass()
+            while class and class:IsValid() do
+                chain[class:GetFName():ToString()] = true
+                class = class:GetSuperStruct()
+            end
+        end)
+        classChains[name] = chain
+    end
+    return chain
+end
+local function isPartisan(actor) return chainOf(actor).BP_Partisan_C == true end
+local function isEnemy(actor) return chainOf(actor).BP_Enemy_C == true end
+local function kindOf(actor) return isPartisan(actor) and "P" or isEnemy(actor) and "E" or "N" end
+local function ignoredClass(name) return name:find("Cinematic", 1, true) or name:find("Render_Character", 1, true) end
+
+-- Death: the game's own Death function (hooked), a known property, or a fall (ragdoll with movement off).
+local function ragdolled(actor)
+    local ok, value = pcall(function() return actor.Mesh:IsSimulatingPhysics(FName("None")) end)
+    if ok and type(value) == "boolean" then return value end
+    ok, value = pcall(function() return actor.Mesh:IsSimulatingPhysics() end)
+    return ok and value == true
+end
+
+local function fallen(actor)
+    local ok, mode = pcall(function() return actor.CharacterMovement.MovementMode end)
+    return ok and tonumber(mode) == 0 and ragdolled(actor)
+end
+
+local function fname(actor)
+    local ok, name = pcall(function() return actor:GetFName():ToString() end)
+    return ok and name or nil
+end
+
+local deaths = {}         -- local actor name -> true once the game ran Death for it
+local onPartisanDamage   -- set by the world section: (actor, damage)
+local onEnemyDamage      -- set by the world section: (actor, damage)
+local onAlert            -- set by the world section: (game state, first parameter)
+local quietTimes = {}
+local function rare(key, seconds, message) -- the same diagnostic line at most once per `seconds`
+    if os.time() - (quietTimes[key] or 0) >= seconds then quietTimes[key] = os.time(); log(message) end
+end
+local gameHooks = { tries = 0, done = {} }
+local hookList = {
+    { "/Game/BluePrints/CoreClasses/Core_Character.Core_Character_C:Death", "death" },
+    { "/Game/BluePrints/CoreClasses/Character/BP_Enemy.BP_Enemy_C:Death", "death" },
+    { "/Game/BluePrints/CoreClasses/Character/BP_Partisan.BP_Partisan_C:Death", "death" },
+    { "/Game/BluePrints/CoreClasses/Character/BP_Partisan.BP_Partisan_C:ReceivePointDamage", "damage" },
+    { "/Game/BluePrints/CoreClasses/Character/BP_Enemy.BP_Enemy_C:ReceivePointDamage", "enemyDamage" },
+    { "/Game/BluePrints/GameModes/Partisans/GameStates/Partisans_GameState.Partisans_GameState_C:CallAlertStarted", "alert" },
+}
+local function hookGame()
+    if gameHooks.tries >= 5 then return end
+    gameHooks.tries = gameHooks.tries + 1
+    local hooked = 0
+    for _, item in ipairs(hookList) do
+        local path, kind = item[1], item[2]
+        if not gameHooks.done[path] then
+            gameHooks.done[path] = pcall(RegisterHook, path, function(context, first)
+                local ok, actor = pcall(function() return context:get() end)
+                if not ok or not actor then return end
+                if kind == "death" then
+                    local name = fname(actor)
+                    if name and not deaths[name] then
+                        deaths[name] = true
+                        log("Death: " .. name)
+                    end
+                elseif kind == "damage" then
+                    local got, damage = pcall(function() return first:get() end)
+                    if got and type(damage) == "number" and onPartisanDamage then onPartisanDamage(actor, damage) end
+                elseif kind == "enemyDamage" then
+                    local got, damage = pcall(function() return first:get() end)
+                    if got and type(damage) == "number" and onEnemyDamage then onEnemyDamage(actor, damage) end
+                elseif kind == "alert" then
+                    local argument
+                    pcall(function() argument = first:get() end)
+                    rare("alert", 5, "Alert started in this game (" .. role .. "), parameter: " .. tostring(argument and (fname(argument) or argument)))
+                    if onAlert then onAlert(actor, argument) end
+                end
+            end)
+        end
+        if gameHooks.done[path] then hooked = hooked + 1 end
+    end
+    if hooked == #hookList then gameHooks.tries = 5 end
+    log("Game hooks: " .. hooked .. " of " .. #hookList)
+end
+
+local function lifeOf(actor, name)
+    if deaths[name] then return 0, 0 end
+    local class = className(actor)
+    local probe = lifeProbe[class]
+    if probe == nil then
+        probe = false
+        for _, candidate in ipairs(lifeCandidates) do
+            local ok, value = pcall(function() return actor[candidate[1]] end)
+            if ok and (type(value) == "boolean" or type(value) == "number") then
+                probe = { name = candidate[1], kind = candidate[2] }
+                break
+            end
+        end
+        lifeProbe[class] = probe
+        log("Life state of " .. class .. ": " .. (probe and (probe.name .. " (" .. probe.kind .. ")") or "Death hook or fall"))
+    end
+    if not probe then return fallen(actor) and 0 or 1, -1 end
+    local ok, value = pcall(function() return actor[probe.name] end)
+    if not ok then return 1, -1 end
+    if probe.kind == "dead" then return value and 0 or 1, -1 end
+    if probe.kind == "alive" then return value and 1 or 0, -1 end
+    return (value or 0) > 0 and 1 or 0, math.floor(value or 0)
+end
+
+local classPaths = {}     -- class name -> "/Game/....BP_X_C", so the other side can create a copy
+local function classPath(actor)
+    local name = className(actor)
+    if classPaths[name] == nil then
+        local ok, full = pcall(function() return actor:GetClass():GetFullName() end)
+        classPaths[name] = ok and full and full:match("%s(/%S+)$") or false
+    end
+    return name, classPaths[name]
+end
+
+local function mapPath()
+    local ok, full = pcall(function() return helpers.GetWorld():GetFullName() end)
+    return ok and full and full:match("(/%S+)$") or "?"
+end
+-- The same mission loaded again (restart after death, a save) is a new world with new characters that reuse
+-- the old names: everything bound to the old one must be forgotten.
+local function worldKey(map)
+    local ok, address = pcall(function() return helpers.GetWorld():GetAddress() end)
+    return map .. "#" .. (ok and tostring(address) or "?")
+end
+local function shortMap(path) return path and (path:match("([^/.]+)$") or path) or "?" end
+
+local function gameplayStatics()
+    return helpers.GetGameplayStatics and helpers.GetGameplayStatics() or StaticFindObject("/Script/Engine.Default__GameplayStatics")
+end
+
+local function stopLocalAi(actor)
+    pcall(function()
+        local controller = actor.Controller
+        if controller and controller:IsValid() then
+            pcall(function() controller:StopMovement() end)
+            pcall(function() controller.BrainComponent:StopLogic("PartisansCoop") end)
+        end
+    end)
+end
+
+local function setHidden(actor, hidden)
+    pcall(function() actor:SetActorHiddenInGame(hidden) end)
+    pcall(function() actor:SetActorEnableCollision(not hidden) end)
+end
+
+-- Last resort when the game's own death did not happen: let the body fall, or hide it.
+local function dropBody(actor)
+    stopLocalAi(actor)
+    local fell = pcall(function()
+        actor.CapsuleComponent:SetCollisionEnabled(0)
+        actor.Mesh:SetCollisionProfileName(FName("Ragdoll"), true)
+        actor.Mesh:SetSimulatePhysics(true)
+    end)
+    if not fell then setHidden(actor, true) end
+end
+
+-- Kill through the game's damage, so its own death (animation, loot, quest counters) runs.
+local function killActor(actor)
+    stopLocalAi(actor)
+    local statics = gameplayStatics()
+    local ok = pcall(function() statics:ApplyPointDamage(actor, 100000, { X = 0, Y = 0, Z = -1 }, {}, nil, nil, nil) end)
+    if not ok then ok = pcall(function() statics:ApplyDamage(actor, 100000, nil, nil, nil) end) end
+    return ok
+end
+
+local function roleOf(actor)
+    local ok, role = pcall(function() return actor.Role end)
+    return ok and tonumber(role) or nil
+end
+
+local function findClass(path)
+    local class
+    pcall(function() class = StaticFindObject(path) end)
+    if (not class or not class:IsValid()) and LoadAsset then
+        pcall(function() LoadAsset(path:gsub("%.[^./]*$", "")) end)
+        pcall(function() class = StaticFindObject(path) end)
+    end
+    return class and class:IsValid() and class or nil
+end
+
+local function spawnCopy(classPathText, x, y, z, yaw)
+    local class = findClass(classPathText)
+    if not class then return nil end
+    local statics = gameplayStatics()
+    local radians = math.rad(yaw or 0) / 2
+    local transform = {
+        Rotation = { X = 0, Y = 0, Z = math.sin(radians), W = math.cos(radians) },
+        Translation = { X = x, Y = y, Z = z + 20 },
+        Scale3D = { X = 1, Y = 1, Z = 1 },
+    }
+    local actor = statics:BeginDeferredActorSpawnFromClass(helpers.GetWorld(), class, transform, 1, nil)
+    if not actor or not actor:IsValid() then return nil end
+    statics:FinishSpawningActor(actor, transform)
+    -- A copy needs an AI controller like the real fighter: to walk (MoveToLocation) and to belong to a team that
+    -- the enemies treat as hostile. If the class did not get one by itself, ask for the default one.
+    local controlled = false
+    pcall(function() controlled = actor.Controller ~= nil and actor.Controller:IsValid() end)
+    if not controlled then pcall(function() actor:SpawnDefaultController() end) end
+    stopLocalAi(actor)
+    return actor
+end
+
+local view
+local worldSerial = 0 -- counts the worlds this game entered; the other side sees a restart as a new number
+local function resetView(map)
+    if view then
+        for _, entry in pairs(view.entries) do
+            if entry.copy and entry.actor:IsValid() then pcall(function() entry.actor:K2_DestroyActor() end) end
+        end
+        if map and view.map == map then log("Mission " .. tostring(map:match("([^/.]+)$")) .. " loaded again: matching starts over") end
+    end
+    if map then worldSerial = worldSerial + 1 end
+    local old = view
+    view = { map = map, worldKey = map and worldKey(map), entries = {}, holdHidden = {}, damages = {}, lastDamage = 0, alertSeen = nil, copies = {}, bound = {}, hiddenByUs = {}, failedClass = {}, index = {}, indexedAt = -100,
+        tick = 0, lastText = nil, peerMap = nil, kills = {}, killsDone = {}, statsLoggedAt = 0,
+        hits = {}, lastHit = 0, pendingKills = {}, copySource = {}, blinded = 0, targets = {}, targetLogs = 0,
+        stats = { total = 0, synced = 0, engine = 0, missing = 0, hidden = 0, dead = 0, spawned = 0, squad = 0 } }
+    -- The other game's hit and damage numbers keep counting across our reloads: keep the last ones seen, or
+    -- its last few seconds of hits would land again on the fresh enemies.
+    if old then view.peerSession, view.lastHit, view.lastDamage = old.peerSession, old.lastHit, old.lastDamage end
+    deaths = {}
+end
+resetView(nil)
+local SPAWNS_PER_SNAPSHOT = 8
+
+-- An entry whose character is gone (killed and removed, or the level reloaded): forget its local name too,
+-- otherwise a new character with the same name is taken for an already matched one.
+local function dropEntry(key, entry)
+    view.entries[key] = nil
+    local name = entry.localName
+    if name then
+        if view.bound[name] == key then view.bound[name] = nil end
+        if entry.copy then view.copies[name] = nil end
+        view.copySource[name] = nil
+    end
+end
+
+-- Player 2's copies of the host's enemies must not see or fight on their own: the host's game decides who is
+-- spotted and who is shot. Their own senses (target detector, detection, AI perception) are switched off.
+local senseComponents = { "Comp_EnemyTargetDetector", "BP_AbsoluteDetectionComponent" }
+local controllerSenses = { "PerceptionComponent", "HearingSensor", "AIPerception", "PawnSensing" }
+local senseClassPaths = { "/Script/AIModule.AISense_Sight", "/Script/AIModule.AISense_Hearing", "/Script/AIModule.AISense_Damage",
+    "/Script/AIModule.AISense_Team", "/Script/AIModule.AISense_Touch", "/Script/AIModule.AISense_Prediction" }
+local senseClasses = {}
+local function blindActor(actor)
+    local done = 0
+    for _, name in ipairs(senseComponents) do
+        pcall(function()
+            local component = actor[name]
+            if component and component:IsValid() then
+                pcall(function() component:SetComponentTickEnabled(false) end)
+                pcall(function() component:Deactivate() end)
+                done = done + 1
+            end
+        end)
+    end
+    -- The AI controller's senses: the perception component (AIC_Enemy has one called HearingSensor) loses every
+    -- sense, a pawn-sensing component stops updating.
+    local controller
+    pcall(function() controller = actor.Controller end)
+    if controller and controller:IsValid() then
+        for _, name in ipairs(controllerSenses) do
+            pcall(function()
+                local sensor = controller[name]
+                if not sensor or not sensor:IsValid() then return end
+                for _, path in ipairs(senseClassPaths) do
+                    pcall(function()
+                        local class = senseClasses[path]
+                        if class == nil then class = StaticFindObject(path) or false; senseClasses[path] = class end
+                        if class and class:IsValid() then sensor:SetSenseEnabled(class, false) end
+                    end)
+                end
+                pcall(function() sensor:SetSensingUpdatesEnabled(false) end)
+                pcall(function() sensor:SetComponentTickEnabled(false) end)
+                pcall(function() sensor:Deactivate() end)
+                done = done + 1
+            end)
+        end
+    end
+    return done
+end
+
+-- Puppets: characters this game shows for the other player (player 2's copies of the host's enemies, both
+-- players' copies of the other squad, extras hidden on player 2) must never think for themselves. Their AI
+-- controller can appear seconds after the character, and the game restarts behaviour trees, so this is
+-- checked twice a second, not once. An enemy also forgets whom it was after.
+local puppetKeys = { "TargetActor", "SuspiciousTarget", "StimuliSource", "AbsoluteDetectionTarget", "SubTargetActor" }
+local puppetKeyNames
+local function holdPuppet(actor, state, enemy)
+    if state.released then return end
+    local controller
+    pcall(function() controller = actor.Controller end)
+    if not controller or not controller:IsValid() then return end
+    local okAddress, address = pcall(function() return controller:GetAddress() end)
+    if not okAddress then address = tostring(controller) end
+    state.checks = (state.checks or 0) + 1
+    local running = false
+    pcall(function() running = controller.BrainComponent:IsRunning() == true end)
+    if state.controller ~= address or running or state.checks % 10 == 0 then
+        if state.controller == address and running then
+            state.restarts = (state.restarts or 0) + 1
+            rare("restart", 10, "AI of " .. tostring(fname(actor)) .. " started again here, stopped (" .. state.restarts .. ")")
+        end
+        state.controller = address
+        pcall(function() controller.BrainComponent:StopLogic("PartisansCoop") end)
+        pcall(function() controller:SetActorTickEnabled(false) end)
+        blindActor(actor)
+    end
+    if enemy then
+        if not puppetKeyNames then
+            puppetKeyNames = {}
+            for index, key in ipairs(puppetKeys) do puppetKeyNames[index] = FName(key) end
+        end
+        pcall(function()
+            local blackboard = controller.Blackboard
+            if not blackboard or not blackboard:IsValid() then return end
+            for _, key in ipairs(puppetKeyNames) do pcall(function() blackboard:ClearValue(key) end) end
+        end)
+    end
+    if (state.restarts or 0) >= 3 then
+        -- The game keeps waking it up: take its controller away for good (it then slides instead of walking).
+        state.released = true
+        pcall(function() controller:UnPossess() end)
+        pcall(function() controller:K2_DestroyActor() end)
+        log("AI of " .. tostring(fname(actor)) .. " kept starting again: its controller was removed")
+    end
+end
+
+local function holdPuppets()
+    local mirror = coopMode == "mirror"
+    if not mirror then return end
+    local count = 0
+    for _, entry in pairs(view.entries) do
+        local puppet = not entry.own and not entry.engine and not entry.killed and (role ~= "Host" or (entry.squad and entry.copy))
+        if puppet and entry.actor:IsValid() then
+            holdPuppet(entry.actor, entry.hold, entry.kind == "E")
+            count = count + 1
+        end
+    end
+    for name, actor in pairs(view.hiddenByUs) do
+        if actor:IsValid() then
+            view.holdHidden[name] = view.holdHidden[name] or {}
+            holdPuppet(actor, view.holdHidden[name], true)
+        end
+    end
+    view.held = count
+end
+
+-- Damage to a copy of the other player's fighter (the host's enemies shooting player 2's Zorin in the host's
+-- game) is sent to the other side and applied to the real fighter there. Lines: "H <number> <name> <damage>".
+local hitNumber = 0
+onPartisanDamage = function(actor, damage)
+    local name = fname(actor)
+    local source = name and view.copySource[name]
+    if not source and name and damage > 0 then
+        rare("hurt:" .. name, 4, string.format("Own fighter %s took %.1f damage here", name, damage))
+    end
+    if not source or damage <= 0 then return end
+    hitNumber = hitNumber + 1
+    view.hits[#view.hits + 1] = { number = hitNumber, name = source, damage = damage, at = os.time() }
+    log(string.format("Copy of the other player's %s took %.1f damage here, sending it", source, damage))
+end
+
+-- ------------------------------------------------------------- targets --
+-- Who each enemy is after: Core_Character.CurrentTarget, the AI controller's focus (where it aims) and the
+-- object keys of its behaviour tree blackboard. A change is logged, so a test shows whether the host's
+-- enemies ever pick player 2's fighters (their copies here) and whether player 2's copies of enemies pick anyone.
+local function objectName(item)
+    if item == nil then return "none" end
+    local text
+    pcall(function()
+        if item.IsValid and not item:IsValid() then text = "none" else text = item:GetFName():ToString() end
+    end)
+    return text or "?"
+end
+
+local blackboardKeySets = {} -- blackboard asset address -> { { name, kind }, ... }
+local function blackboardKeys(blackboard)
+    local asset = blackboard.BlackboardAsset
+    if not asset or not asset:IsValid() then return {} end
+    local address = asset:GetAddress()
+    if blackboardKeySets[address] then return blackboardKeySets[address] end
+    local assetName = asset:GetFullName()
+    local keys, guard = {}, 0
+    while asset and asset:IsValid() and guard < 4 do
+        guard = guard + 1
+        pcall(function()
+            asset.Keys:ForEach(function(_, element)
+                local entry = element:get()
+                local kind = "?"
+                pcall(function() kind = (entry.KeyType:GetClass():GetFName():ToString():gsub("^BlackboardKeyType_", "")) end)
+                keys[#keys + 1] = { name = entry.EntryName:ToString(), kind = kind }
+            end)
+        end)
+        local okParent, parent = pcall(function() return asset.Parent end)
+        asset = okParent and parent or nil
+    end
+    blackboardKeySets[address] = keys
+    log("Blackboard " .. assetName:match("[^./]+$") .. ": " .. #keys .. " keys")
+    return keys
+end
+
+local function blackboardValue(blackboard, key)
+    local ok, value = pcall(function()
+        local id = FName(key.name)
+        if key.kind == "Object" or key.kind == "Class" then return objectName(blackboard:GetValueAsObject(id)) end
+        if key.kind == "Bool" then return tostring(blackboard:GetValueAsBool(id)) end
+        if key.kind == "Int" then return tostring(blackboard:GetValueAsInt(id)) end
+        if key.kind == "Float" then return string.format("%.1f", blackboard:GetValueAsFloat(id)) end
+        if key.kind == "Enum" or key.kind == "NativeEnum" then return tostring(blackboard:GetValueAsEnum(id)) end
+        if key.kind == "Name" then return blackboard:GetValueAsName(id):ToString() end
+        if key.kind == "Vector" then
+            local v = blackboard:GetValueAsVector(id)
+            return string.format("%d,%d,%d", math.floor(v.X), math.floor(v.Y), math.floor(v.Z))
+        end
+        return key.kind
+    end)
+    return ok and value or "?"
+end
+
+-- "target=X focus=Y Key=Z": CurrentTarget, focus and up to four object keys of the blackboard.
+local function targetText(actor, allKeys)
+    local parts = {}
+    local current = "?"
+    pcall(function() current = objectName(actor.CurrentTarget) end)
+    parts[#parts + 1] = "target=" .. current
+    pcall(function()
+        local controller = actor.Controller
+        if not controller or not controller:IsValid() then parts[#parts + 1] = "controller=none"; return end
+        pcall(function() parts[#parts + 1] = "focus=" .. objectName(controller:GetFocusActor()) end)
+        local blackboard = controller.Blackboard
+        if not blackboard or not blackboard:IsValid() then return end
+        local shown = 0
+        for _, key in ipairs(blackboardKeys(blackboard)) do
+            if allKeys or key.kind == "Object" then
+                parts[#parts + 1] = key.name .. "=" .. blackboardValue(blackboard, key)
+                shown = shown + 1
+                if not allKeys and shown >= 4 then break end
+            end
+        end
+    end)
+    return table.concat(parts, " ")
+end
+
+local function whoseName(name)
+    local source = view.copySource[name]
+    return source and (name .. " (copy of the other player's " .. source .. ")") or name
+end
+
+local TARGET_LOGS_PER_MAP = 200
+local function watchTargets()
+    if (view.targetLogs or 0) >= TARGET_LOGS_PER_MAP then return end
+    view.targets = view.targets or {}
+    for name, actor in pairs(view.index) do
+        if actor:IsValid() and isEnemy(actor) and not view.hiddenByUs[name] then
+            local text = targetText(actor, false)
+            local before = view.targets[name]
+            if before ~= text then
+                view.targets[name] = text
+                local idle = true
+                for value in text:gmatch("=(%S+)") do
+                    if value ~= "none" and value ~= "?" then idle = false end
+                end
+                if before or not idle then
+                    view.targetLogs = (view.targetLogs or 0) + 1
+                    local marked = text:gsub("=([%w_]+)", function(value)
+                        return view.copySource[value] and ("=" .. whoseName(value)) or nil
+                    end)
+                    log("Target: " .. name .. " " .. marked)
+                    if view.targetLogs >= TARGET_LOGS_PER_MAP then log("Target log limit reached on this map") end
+                end
+            end
+        end
+    end
+end
+
+-- -------------------------------------------------------------- shared --
+-- Mirror mode beyond positions: damage to enemies both ways, the host's alert, Articy variables (dialogue, quest
+-- and tutorial flags) and a log of the quest keepers. Each part can be switched off in the `share` table above.
+local sessionId = tostring(os.time()) -- tells the other side that this game (and its numbering) started anew
+local applyingRemote = false          -- damage we apply for the other game must not be sent back to it
+local damageNumber = 0
+onEnemyDamage = function(actor, damage)
+    if applyingRemote or not share.enemyDamage or coopMode ~= "mirror" or damage <= 0 then return end
+    local name = fname(actor)
+    if not name then return end
+    local target
+    if role == "Host" then
+        if view.copies[name] then return end
+        target = name
+    else
+        local key = view.bound[name] -- the host's name of the enemy this puppet shows
+        if not key or key:find("^peer:") then return end
+        target = key
+    end
+    damageNumber = damageNumber + 1
+    view.damages[#view.damages + 1] = { number = damageNumber, name = target, damage = damage, at = os.time() }
+end
+
+local function applyRemoteDamage(actor, damage)
+    applyingRemote = true
+    local ok = pcall(function()
+        gameplayStatics():ApplyPointDamage(actor, damage, { X = 0, Y = 0, Z = -1 }, {}, nil, nil, nil)
+    end)
+    applyingRemote = false
+    return ok
+end
+
+local function gameState()
+    local state
+    pcall(function() state = FindFirstOf("Partisans_GameState_C") end)
+    if state and state:IsValid() then return state end
+end
+
+-- The host's alert: counted per world, so player 2 starts each one once.
+local alert = { count = 0, argument = "-" }
+onAlert = function(_, argument)
+    alert.count = alert.count + 1
+    local kind = type(argument)
+    if kind == "number" or kind == "boolean" then alert.argument = "n:" .. tostring(argument)
+    elseif argument ~= nil and fname(argument) then alert.argument = "o:" .. fname(argument)
+    else alert.argument = "-" end
+end
+
+local function hostAlertLine()
+    local state = gameState()
+    local active = false
+    pcall(function() active = state.IsAlertInProgress == true end)
+    return string.format("A %d %d %s", alert.count, active and 1 or 0, alert.argument)
+end
+
+local function startAlertHere(argument)
+    local state = gameState()
+    if not state then return end
+    local active = false
+    pcall(function() active = state.IsAlertInProgress == true end)
+    if active then return end
+    local value
+    local kind, text = (argument or "-"):match("^(%a):(.+)$")
+    if kind == "n" then value = tonumber(text) or (text == "true")
+    elseif kind == "o" then
+        local entry = view.entries[text] or view.entries["peer:" .. text]
+        value = entry and entry.actor or view.index[text]
+    end
+    local ok, err = pcall(function() state:CallAlertStarted(value) end)
+    if not ok then ok, err = pcall(function() state:CallAlertStarted() end) end
+    log("The host's alert started here too" .. (ok and "" or (": " .. tostring(err))))
+    if showEvent then showEvent("Тревога у хоста: враги подняты и у тебя") end
+end
+
+-- ------------------------------------------------------------- articy --
+-- Articy global variables hold the dialogue state and, in many games, quest and tutorial flags. Both games read
+-- theirs once a second; a change made here is sent with a number, and the host also sends all its values in
+-- turn, so player 2 ends up with the host's state even after loading a different save.
+local gv = { vars = nil, names = nil, base = {}, outbox = {}, number = 0, lastIn = 0, pending = {}, cursor = 0,
+    quietUntil = 0, setter = nil, worldKey = nil, missing = 0 }
+
+local function findGlobals()
+    local best
+    for _, object in ipairs(FindAllOf("ArticyGlobalVariables") or {}) do
+        local ok, full = pcall(function() return object:GetFullName() end)
+        if ok and full and not full:find("Default__", 1, true) then
+            if not best or full:find("Transient", 1, true) then best = object end
+        end
+    end
+    return best
+end
+
+local articyKinds = { ArticyBool = "b", ArticyInt = "i", ArticyString = "s" }
+local function loadVariables(globals)
+    local vars, names = {}, {}
+    pcall(function()
+        globals:GetClass():ForEachProperty(function(nsProperty)
+            local namespace = nsProperty:GetFName():ToString()
+            local okNs, ns = pcall(function() return globals[namespace] end)
+            if not okNs or not ns or not ns.IsValid or not ns:IsValid() then return end
+            pcall(function()
+                ns:GetClass():ForEachProperty(function(varProperty)
+                    local variable = varProperty:GetFName():ToString()
+                    local okVar, object = pcall(function() return ns[variable] end)
+                    if okVar and object and object.IsValid and object:IsValid() then
+                        local kind = articyKinds[object:GetClass():GetFName():ToString()]
+                        if kind then
+                            local full = namespace .. "." .. variable
+                            vars[full] = { object = object, kind = kind, namespace = namespace, name = variable }
+                            names[#names + 1] = full
+                        end
+                    end
+                end)
+            end)
+        end)
+    end)
+    table.sort(names)
+    return vars, names
+end
+
+local function readVariable(entry)
+    local ok, value = pcall(function() return entry.object.Value end)
+    if not ok or value == nil then return nil end
+    if entry.kind == "b" then return value and "1" or "0" end
+    if entry.kind == "i" then return tostring(math.floor(tonumber(value) or 0)) end
+    if type(value) ~= "string" then pcall(function() value = value:ToString() end) end
+    return (tostring(value):gsub("[\r\n]", " "))
+end
+
+local function typed(entry, text)
+    if entry.kind == "b" then return text == "1" end
+    if entry.kind == "i" then return math.floor(tonumber(text) or 0) end
+    return text
+end
+
+-- Set through the game's own setter (it tells the listeners), falling back to the value itself.
+local function setVariable(full, entry, text)
+    local globals = gv.globals
+    local value = typed(entry, text)
+    local setter = entry.kind == "b" and "SetBoolVariable" or entry.kind == "i" and "SetIntVariable" or "SetStringVariable"
+    local ways = {
+        function() globals[setter](globals, { FullName = FName(full), Namespace = FName(entry.namespace), Variable = FName(entry.name) }, value) end,
+        function() globals[setter](globals, { FullName = FName(full), VariableNamespace = FName(entry.namespace), VariableName = FName(entry.name) }, value) end,
+        function() globals[setter](globals, { FullName = FName(full) }, value) end,
+        function() entry.object.Value = value end,
+    }
+    local order = gv.setter and { gv.setter, 1, 2, 3, 4 } or { 1, 2, 3, 4 }
+    for _, index in ipairs(order) do
+        if pcall(ways[index]) and readVariable(entry) == text then
+            if gv.setter ~= index then gv.setter = index; log("Articy variables are set by way " .. index) end
+            return true
+        end
+    end
+    return false
+end
+
+local function syncArticy(sameWorld)
+    if not share.articy or coopMode ~= "mirror" then return end
+    if not gv.globals or not gv.globals:IsValid() then
+        gv.globals, gv.vars = findGlobals(), nil
+        if not gv.globals then
+            gv.missing = gv.missing + 1
+            if gv.missing == 30 then log("Articy global variables not found: dialogue and quest flags are not shared") end
+            return
+        end
+    end
+    if not gv.vars then
+        gv.vars, gv.names = loadVariables(gv.globals)
+        gv.base = {}
+        for full, entry in pairs(gv.vars) do gv.base[full] = readVariable(entry) end
+        log("Articy global variables: " .. #gv.names .. " in " .. gv.globals:GetFullName())
+        return
+    end
+    -- A freshly loaded world (new game, save, next map) sets many variables at once: that is not news for the
+    -- other game. The first seconds only update what we know.
+    if gv.worldKey ~= view.worldKey then gv.worldKey, gv.quietUntil = view.worldKey, os.time() + 10 end
+    local quiet = os.time() < gv.quietUntil or not sameWorld
+    for _, full in ipairs(gv.names) do
+        local value = readVariable(gv.vars[full])
+        if value ~= nil and value ~= gv.base[full] then
+            gv.base[full] = value
+            if not quiet then
+                gv.number = gv.number + 1
+                gv.outbox[#gv.outbox + 1] = { number = gv.number, name = full, value = value, at = os.time() }
+                gv.pending[full] = os.time()
+                rare("gv:" .. full, 5, "Articy " .. full .. " = " .. value .. " here, sending it")
+            end
+        end
+    end
+end
+
+-- Lines for world.txt: our recent changes, and on the host a slice of all values in turn.
+local function articyLines(lines)
+    if not share.articy or not gv.names then return end
+    local keep = {}
+    for _, change in ipairs(gv.outbox) do
+        if os.time() - change.at <= 4 then
+            keep[#keep + 1] = change
+            lines[#lines + 1] = string.format("G %d %s %s", change.number, change.name, change.value)
+        end
+    end
+    gv.outbox = keep
+    if role == "Host" and #gv.names > 0 then
+        for _ = 1, math.min(30, #gv.names) do
+            gv.cursor = gv.cursor % #gv.names + 1
+            local full = gv.names[gv.cursor]
+            if gv.base[full] then lines[#lines + 1] = string.format("G 0 %s %s", full, gv.base[full]) end
+        end
+    end
+end
+
+local function applyArticy(changes)
+    if not share.articy or not gv.vars then return end
+    local applied = 0
+    for _, change in ipairs(changes) do
+        local number, full, value = change[1], change[2], change[3]
+        local entry = gv.vars[full]
+        local fresh = number > gv.lastIn
+        if number > gv.lastIn then gv.lastIn = number end
+        -- A state line (number 0) must not undo our own change that the host has not applied yet.
+        local mine = number == 0 and gv.pending[full] and os.time() - gv.pending[full] < 6
+        if entry and (fresh or number == 0) and not mine and gv.base[full] ~= value then
+            if setVariable(full, entry, value) then
+                gv.base[full] = value
+                applied = applied + 1
+                if number > 0 then rare("gvin:" .. full, 5, "Articy " .. full .. " = " .. value .. " from the other game") end
+            else
+                rare("gvfail", 30, "Could not set Articy " .. full)
+            end
+        end
+    end
+    if applied > 0 then view.articyApplied = (view.articyApplied or 0) + applied end
+end
+
+-- ------------------------------------------------------------- quests --
+-- Which quest functions run, with what: once a mission has quest keepers, every function of their classes is
+-- hooked and its calls are logged. That shows what to replay in the other game to share quests.
+local questHooks = { done = {}, classes = {}, logged = 0, world = nil }
+local questSkip = { "^ExecuteUbergraph", "^UserConstructionScript", "^Receive", "Tick", "^Get", "^Is", "^Has", "^Can", "^Should" }
+local function hookQuestClass(class)
+    while class and class:IsValid() do
+        local className = class:GetFName():ToString()
+        if questHooks.classes[className] or class:GetFullName():find("/Script/", 1, true) then return end
+        questHooks.classes[className] = true
+        class:ForEachFunction(function(fn)
+            local name = fn:GetFName():ToString()
+            for _, pattern in ipairs(questSkip) do if name:find(pattern) then return end end
+            local path = fn:GetFullName():gsub("^Function ", "")
+            if questHooks.done[path] then return end
+            questHooks.done[path] = pcall(RegisterHook, path, function(context, first)
+                if questHooks.logged >= 400 then return end
+                local owner, argument = "?", ""
+                pcall(function() owner = fname(context:get()) or "?" end)
+                pcall(function()
+                    local value = first:get()
+                    local kind = type(value)
+                    if kind == "number" or kind == "boolean" or kind == "string" then argument = tostring(value)
+                    elseif value ~= nil then argument = fname(value) or tostring(value) end
+                end)
+                if os.time() - (quietTimes["q:" .. path] or 0) >= 1 then
+                    quietTimes["q:" .. path] = os.time()
+                    questHooks.logged = questHooks.logged + 1
+                    log(string.format("Quest call: %s:%s(%s)", owner, name, argument))
+                end
+            end)
+        end)
+        class = class:GetSuperStruct()
+    end
+end
+
+local function watchQuests()
+    if not share.questLog then return end
+    if questHooks.world == view.worldKey then return end
+    local state = gameState()
+    if not state then return end
+    local keepers = {}
+    pcall(function()
+        state.QuestKeepers:ForEach(function(_, element)
+            local keeper = element:get()
+            if keeper and keeper:IsValid() then keepers[#keepers + 1] = keeper end
+        end)
+    end)
+    if #keepers == 0 then return end
+    questHooks.world = view.worldKey
+    local names = {}
+    for _, keeper in ipairs(keepers) do
+        names[#names + 1] = fname(keeper) or "?"
+        pcall(hookQuestClass, keeper:GetClass())
+    end
+    pcall(function()
+        hookQuestClass(StaticFindObject("/Game/UI/Widget/Player/QuestMenu/UI_QuestMenu.UI_QuestMenu_C"))
+    end)
+    local hooked = 0
+    for _, ok in pairs(questHooks.done) do if ok then hooked = hooked + 1 end end
+    log("Quest keepers here: " .. #keepers .. " (" .. table.concat(names, ", ") .. "), quest functions hooked: " .. hooked)
+end
+
+-- ------------------------------------------------------------ snapshot --
+-- The bridge carries ASCII only: bytes outside it (a Cyrillic letter in a class name) travel as %XX.
+local function escape(text) return (text:gsub("[\128-\255%%]", function(c) return string.format("%%%02X", c:byte()) end)) end
+local function unescape(text) return (text:gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end)) end
+local lastWorld
+local function writeWorld()
+    if role ~= "Host" and coopMode == "join" then return end -- in a joined game player 2 has no world of its own
+    local map = mapPath()
+    if view.worldKey ~= worldKey(map) then resetView(map) end
+    local lines, classes = { "M " .. map, "S " .. sessionId .. " " .. worldSerial }, {}
+    local withOthers = role == "Host"
+    for _, actor in ipairs(FindAllOf("Character") or {}) do
+        local name = actor:IsValid() and fname(actor)
+        if name and not name:find("%s") and not view.copies[name] then
+            local kind = kindOf(actor)
+            local class, path = classPath(actor)
+            if (kind == "P" or withOthers) and not ignoredClass(class) then
+                local position = actor:K2_GetActorLocation()
+                local rotation = actor:K2_GetActorRotation()
+                local alive, health = lifeOf(actor, name)
+                if path and not classes[class] then classes[class] = true; lines[#lines + 1] = "C " .. class .. " " .. path end
+                lines[#lines + 1] = string.format("%s %s %d %d %d %d %d %d %s", kind, name,
+                    math.floor(position.X + 0.5), math.floor(position.Y + 0.5), math.floor(position.Z + 0.5),
+                    math.floor((rotation.Yaw or 0) + 0.5), alive, health, class)
+            end
+        end
+        if #lines >= 450 then break end
+    end
+    for name in pairs(view.kills) do lines[#lines + 1] = "K " .. name end
+    local keep = {}
+    for _, hit in ipairs(view.hits) do
+        if os.time() - hit.at <= 3 then
+            keep[#keep + 1] = hit
+            lines[#lines + 1] = string.format("H %d %s %.1f", hit.number, hit.name, hit.damage)
+        end
+    end
+    view.hits = keep
+    keep = {}
+    for _, damage in ipairs(view.damages) do
+        if os.time() - damage.at <= 3 then
+            keep[#keep + 1] = damage
+            lines[#lines + 1] = string.format("D %d %s %.1f", damage.number, damage.name, damage.damage)
+        end
+    end
+    view.damages = keep
+    if role == "Host" and share.alert then lines[#lines + 1] = hostAlertLine() end
+    articyLines(lines)
+    local text = escape(table.concat(lines, "\n"))
+    if text ~= lastWorld and write(paths.world, text, true) then lastWorld = text end
+end
+
+-- ---------------------------------------------------------------- apply --
+local function reindex()
+    view.index = {}
+    for _, actor in ipairs(FindAllOf("Character") or {}) do
+        local name = actor:IsValid() and fname(actor)
+        if name then view.index[name] = actor end
+    end
+    view.indexedAt = view.tick
+end
+
+-- The nearest local enemy of the same class that is not bound to a host enemy yet.
+local function nearestFree(class, x, y)
+    local best, bestName, bestDistance = nil, nil, 2500 * 2500
+    for name, actor in pairs(view.index) do
+        if not view.bound[name] and not view.copies[name] and actor:IsValid() and className(actor) == class then
+            local position = actor:K2_GetActorLocation()
+            local distance = (position.X - x) ^ 2 + (position.Y - y) ^ 2
+            if distance < bestDistance then best, bestName, bestDistance = actor, name, distance end
+        end
+    end
+    return best, bestName
+end
+
+local function makeCopy(key, path, class, x, y, z, yaw)
+    if not path or view.failedClass[path] then return nil end
+    local ok, copy = pcall(spawnCopy, path, x, y, z, yaw)
+    if ok and copy then
+        view.copies[fname(copy) or key] = true
+        local controller = "none"
+        pcall(function()
+            local c = copy.Controller
+            if c and c:IsValid() then controller = c:GetClass():GetFName():ToString() end
+        end)
+        rare("copy:" .. tostring(class), 600, "Copy of " .. tostring(class) .. " created, controller: " .. controller)
+        return copy
+    end
+    view.failedClass[path] = true
+    log("Cannot create a copy of " .. tostring(class) .. ": " .. tostring(copy))
+end
+
+local function readPeerWorld()
+    local text
+    local file = io.open(paths.peerWorld, "rb")
+    if file then text = file:read("*a"); file:close() end
+    if not text then return end
+    local map = mapPath()
+    if view.worldKey ~= worldKey(map) then resetView(map) end
+    -- Parsed on every read (4 times a second), changed or not: deaths and extras are checked against it.
+    text = unescape(text)
+    view.tick = view.tick + 1
+    if view.tick - view.indexedAt >= 8 then reindex() end
+    local classes, entries, killed, hits, damages, articy = {}, {}, {}, {}, {}, {}
+    local peerSession, peerSerial, hostAlert
+    view.peerMap = nil
+    for line in text:gmatch("[^\r\n]+") do
+        local first = line:sub(1, 2)
+        if first == "M " then view.peerMap = line:sub(3)
+        elseif first == "C " then
+            local class, path = line:match("^C (%S+) (%S+)")
+            if class then classes[class] = path end
+        elseif first == "K " then killed[#killed + 1] = line:match("^K (%S+)")
+        elseif first == "H " then
+            local number, name, damage = line:match("^H (%d+) (%S+) ([%d%.]+)")
+            if number then hits[#hits + 1] = { tonumber(number), name, tonumber(damage) } end
+        elseif first == "D " then
+            local number, name, damage = line:match("^D (%d+) (%S+) ([%d%.]+)")
+            if number then damages[#damages + 1] = { tonumber(number), name, tonumber(damage) } end
+        elseif first == "G " then
+            local number, name, value = line:match("^G (%d+) (%S+) (.*)$")
+            if number then articy[#articy + 1] = { tonumber(number), name, value } end
+        elseif first == "S " then
+            local session, serial = line:match("^S (%S+) (%d+)")
+            peerSession, peerSerial = session, tonumber(serial)
+        elseif first == "A " then
+            local count, active, argument = line:match("^A (%d+) ([01]) (%S+)")
+            if count then hostAlert = { count = tonumber(count), active = active == "1", argument = argument } end
+        else
+            local entry = { line:match("^([PEN]) (%S+) (%-?%d+) (%-?%d+) (%-?%d+) (%-?%d+) ([01]) (%-?%d+) ?(%S*)") }
+            if entry[1] then entries[#entries + 1] = entry end
+        end
+    end
+    local sameMap = view.peerMap == nil or view.peerMap == map
+    local mirrorMode = coopMode == "mirror"
+    -- The other game started anew (its numbering too): forget the numbers seen from the old one.
+    if peerSession and peerSession ~= view.peerSession then
+        if view.peerSession then view.lastHit, view.lastDamage, gv.lastIn = 0, 0, 0 end
+        view.peerSession, view.hostSerial = peerSession, nil
+    end
+    -- The host restarted the mission (death screen, "restart"): player 2 restarts it too.
+    if role ~= "Host" and mirrorMode and peerSerial then
+        if not view.hostSerial then view.hostSerial = peerSerial
+        elseif peerSerial > view.hostSerial then
+            view.hostSerial = peerSerial
+            if share.restart and view.peerMap == map and not view.restarting then
+                view.restarting = true
+                local level = shortMap(map)
+                log("The host restarted " .. level .. ": restarting it here too")
+                if showEvent then showEvent("Хост перезапустил миссию: она перезапускается и у тебя") end
+                local ok, err = pcall(function() gameplayStatics():OpenLevel(helpers.GetWorld(), FName(level), true, "") end)
+                if not ok then log("Restart failed: " .. tostring(err)); view.restarting = false end
+            end
+        end
+    end
+    -- The host's alert: start each one here once (player 2's own enemies never raise one, they are puppets).
+    if role ~= "Host" and mirrorMode and share.alert and hostAlert and sameMap then
+        if view.alertSeen == nil then view.alertSeen = hostAlert.active and hostAlert.count - 1 or hostAlert.count end
+        if hostAlert.active and hostAlert.count > view.alertSeen then
+            view.alertSeen = hostAlert.count
+            startAlertHere(hostAlert.argument)
+        end
+        view.hostAlertActive = hostAlert.active
+    end
+    -- Damage to enemies in the other game, applied to the same enemy here.
+    if mirrorMode and share.enemyDamage and sameMap then
+        for _, damage in ipairs(damages) do
+            local number, name, amount = damage[1], damage[2], damage[3]
+            if number > view.lastDamage then
+                view.lastDamage = number
+                local actor
+                if role == "Host" then actor = view.index[name]
+                else
+                    local entry = view.entries[name]
+                    actor = entry and not entry.killed and entry.actor
+                end
+                local localName = actor and fname(actor)
+                if actor and actor:IsValid() and localName and not deaths[localName] then
+                    local ok = applyRemoteDamage(actor, amount)
+                    rare("dmg:" .. name, 3, string.format("%s took %.1f damage in the other game%s", name, amount, ok and "" or " (damage failed)"))
+                end
+            end
+        end
+    end
+    if mirrorMode and sameMap then applyArticy(articy) end
+    local stats = { total = 0, synced = 0, engine = 0, missing = 0, hidden = 0, dead = 0, spawned = 0, squad = 0 }
+    local seen, spawns = {}, 0
+    local mirror = coopMode == "mirror"
+
+    -- Host, mirror: enemies player 2 killed in its game.
+    if role == "Host" then
+        for _, name in ipairs(killed) do
+            if not view.killsDone[name] then
+                view.killsDone[name] = true
+                local actor = view.index[name]
+                if actor and actor:IsValid() and not deaths[name] then
+                    log("Player 2 killed " .. name .. (killActor(actor) and "" or " (damage failed)"))
+                    view.pendingKills[name] = { actor = actor, tick = view.tick }
+                elseif not actor then
+                    log("Player 2 killed " .. name .. ", but there is no such character here")
+                end
+            end
+        end
+        -- Did the game's damage really kill it? If not, let the body fall so both games agree.
+        for name, pending in pairs(view.pendingKills) do
+            if not pending.actor:IsValid() or deaths[name] or fallen(pending.actor) then
+                log("Kill check: " .. name .. " is dead here too")
+                view.pendingKills[name] = nil
+            elseif view.tick - pending.tick >= 6 then
+                log("Kill check: " .. name .. " did not die from the damage, dropping the body")
+                dropBody(pending.actor)
+                deaths[name] = true
+                view.pendingKills[name] = nil
+            end
+        end
+    end
+    -- Hits on our fighters' copies in the other game: apply them to the real fighters here.
+    for _, hit in ipairs(hits) do
+        local number, name, damage = hit[1], hit[2], hit[3]
+        if number > view.lastHit then
+            view.lastHit = number
+            local actor = view.index[name]
+            if actor and actor:IsValid() and not deaths[name] then
+                local statics = gameplayStatics()
+                local ok = pcall(function() statics:ApplyPointDamage(actor, damage, { X = 0, Y = 0, Z = -1 }, {}, nil, nil, nil) end)
+                log(string.format("%s was hit for %.1f in the other game%s", name, damage, ok and "" or " (damage failed)"))
+            end
+        end
+    end
+
+    for _, parsed in ipairs(entries) do
+        local kind, name, x, y, z, yaw, alive, _, class = table.unpack(parsed)
+        x, y, z, yaw = tonumber(x), tonumber(y), tonumber(z), tonumber(yaw)
+        local hostDead = alive == "0"
+        local path = class ~= "" and classes[class]
+        -- Which entries this side mirrors: the other squad (as a copy) always in mirror mode; on player 2 the
+        -- host's enemies (mirror) or everyone (join). The host only shows player 2's squad.
+        local squad = mirror and kind == "P"
+        local wanted = sameMap and (squad or (role ~= "Host" and (not mirror or kind == "E")))
+        if wanted then
+            stats.total = stats.total + 1
+            local key = (squad and "peer:" or "") .. name
+            seen[key] = true
+            local entry = view.entries[key]
+            if entry and not entry.actor:IsValid() then dropEntry(key, entry); entry = nil end
+            if not entry then
+                local actor, localName, copy
+                if not squad then
+                    actor, localName = view.index[name], name
+                    if actor and (not actor:IsValid() or view.bound[name] or view.copies[name]) then actor = nil end
+                    if not actor and mirror then actor, localName = nearestFree(class, x, y) end
+                end
+                if not actor and not hostDead and spawns < SPAWNS_PER_SNAPSHOT then
+                    spawns = spawns + 1
+                    actor = makeCopy(key, path, class, x, y, z, yaw)
+                    localName, copy = actor and fname(actor), actor ~= nil
+                end
+                if actor then
+                    -- In a joined game the engine may already replicate it; partisans there are player 2's own.
+                    local own = not mirror and kind == "P"
+                    pcall(function() own = own or (not copy and actor:IsPlayerControlled()) end)
+                    entry = { actor = actor, localName = localName, copy = copy, own = own, squad = squad, kind = kind,
+                        engine = not copy and roleOf(actor) ~= ROLE_AUTHORITY, hold = {} }
+                    view.entries[key] = entry
+                    if localName then view.bound[localName] = key end
+                    if view.hiddenByUs[localName] then view.hiddenByUs[localName] = nil; setHidden(actor, false) end
+                    if not entry.own and not entry.engine then stopLocalAi(actor) end
+                    if squad and copy and localName then view.copySource[localName] = name end
+                    if mirror and role ~= "Host" and not squad and kind == "E" then
+                        view.blinded = view.blinded + 1
+                        if blindActor(actor) == 0 then rare("blind", 30, "No senses found to switch off on " .. tostring(localName)) end
+                    end
+                end
+            end
+            if not entry then
+                stats.missing = stats.missing + 1
+            elseif entry.engine then
+                stats.engine = stats.engine + 1
+            else
+                entry.target = { X = x, Y = y, Z = z, Yaw = yaw }
+                entry.moveSent = false
+                local localDead = deaths[entry.localName] or fallen(entry.actor)
+                if hostDead and not entry.own and not entry.killed then
+                    entry.killed, entry.killTick = true, view.tick
+                    if not localDead and not killActor(entry.actor) then dropBody(entry.actor) end
+                elseif entry.killed and not localDead and entry.killTick and view.tick - entry.killTick >= 4 then
+                    entry.killTick = nil
+                    dropBody(entry.actor) -- the game's damage did not kill it
+                elseif mirror and not hostDead and localDead and not entry.killed and not entry.squad then
+                    if not view.kills[name] then log("Killed the host's " .. name .. " here (local " .. tostring(entry.localName) .. "), telling the host") end
+                    view.kills[name] = true -- player 2 killed it: tell the host
+                end
+                if hostDead then view.kills[name] = nil; stats.dead = stats.dead + 1 end
+                if entry.copy then stats.spawned = stats.spawned + 1 end
+                if entry.squad then stats.squad = stats.squad + 1 end
+                stats.synced = stats.synced + 1
+            end
+        end
+    end
+
+    -- Gone from the other side: copies are removed, matched local characters hidden.
+    if stats.total > 0 or not sameMap then
+        for key, entry in pairs(view.entries) do
+            if not seen[key] then
+                if entry.copy then
+                    pcall(function() entry.actor:K2_DestroyActor() end)
+                    if entry.localName then view.copies[entry.localName] = nil end
+                elseif entry.actor:IsValid() and not entry.own and not entry.engine then
+                    setHidden(entry.actor, true)
+                    stopLocalAi(entry.actor)
+                    if entry.localName then view.hiddenByUs[entry.localName] = entry.actor end
+                end
+                if entry.localName then view.bound[entry.localName] = nil end
+                view.entries[key] = nil
+            end
+        end
+    end
+    -- Mirror, player 2: its own enemies that match none of the host's are extra: hide them (no duplicates).
+    if mirror and role ~= "Host" and sameMap and stats.total > 0 and view.tick >= 8 then
+        for name, actor in pairs(view.index) do
+            if not view.bound[name] and not view.copies[name] and actor:IsValid() and isEnemy(actor) then
+                if not view.hiddenByUs[name] then
+                    setHidden(actor, true)
+                    stopLocalAi(actor)
+                    blindActor(actor)
+                    view.hiddenByUs[name] = actor
+                end
+                stats.hidden = stats.hidden + 1
+            end
+        end
+    end
+    view.stats = stats
+    if view.tick - view.statsLoggedAt >= 40 then
+        view.statsLoggedAt = view.tick
+        log(string.format("World (%s) from %s on %s: %d characters, %d synced (%d created here, %d squad), %d by the engine, %d missing, %d dead, %d hidden, %d held",
+            coopMode, role == "Host" and "player 2" or "host", shortMap(view.peerMap), stats.total, stats.synced, stats.spawned, stats.squad,
+            stats.engine, stats.missing, stats.dead, stats.hidden, view.held or 0))
+    end
+end
+
+-- Movement: a copy walks to the target with its own controller (MoveToLocation), so it animates.
+-- Far behind (teleports, loading, no navigation) it is placed directly; standing still it turns.
+local function smoothWorld()
+    for key, entry in pairs(view.entries) do
+        local actor, target = entry.actor, entry.target
+        if not actor:IsValid() then
+            dropEntry(key, entry)
+        elseif target and not entry.killed and not entry.engine then
+            local position = actor:K2_GetActorLocation()
+            local dx, dy, dz = target.X - position.X, target.Y - position.Y, target.Z - position.Z
+            local distance = dx * dx + dy * dy
+            if distance > 1500 * 1500 then
+                pcall(function()
+                    actor:K2_SetActorLocationAndRotation({ X = target.X, Y = target.Y, Z = target.Z + 20 },
+                        { Pitch = 0, Yaw = target.Yaw, Roll = 0 }, false, {}, true)
+                end)
+            elseif distance > 60 * 60 then
+                if not entry.moveSent then
+                    entry.moveSent = true
+                    entry.walks = pcall(function()
+                        actor.Controller:MoveToLocation({ X = target.X, Y = target.Y, Z = target.Z }, 30, false, true, true, false, nil, true)
+                    end)
+                end
+                if not entry.walks then
+                    pcall(function()
+                        actor:K2_SetActorLocationAndRotation(
+                            { X = position.X + dx * 0.35, Y = position.Y + dy * 0.35, Z = position.Z + dz * 0.35 },
+                            { Pitch = 0, Yaw = target.Yaw, Roll = 0 }, false, {}, true)
+                    end)
+                end
+            else
+                local rotation = actor:K2_GetActorRotation()
+                local turn = ((target.Yaw - (rotation.Yaw or 0)) + 180) % 360 - 180
+                if math.abs(turn) > 5 then
+                    pcall(function() actor:K2_SetActorRotation({ Pitch = 0, Yaw = (rotation.Yaw or 0) + turn * 0.3, Roll = 0 }, true) end)
+                end
+            end
+        end
+    end
+end
+
+local worldLoopTicks = 0
+local function worldLoop()
+    if not inMissionWorld() then return end
+    worldLoopTicks = worldLoopTicks + 1
+    local ok, err
+    if worldLoopTicks % 20 == 1 then
+        ok, err = pcall(hookGame)
+        if not ok then log("Game hooks: " .. tostring(err)) end
+    end
+    if worldLoopTicks % 6 == 0 then
+        ok, err = pcall(writeWorld)
+        if not ok then quiet("snapshot", "World snapshot: " .. tostring(err)) end
+    end
+    if worldLoopTicks % 5 == 0 then
+        ok, err = pcall(readPeerWorld)
+        if not ok then log("World apply: " .. tostring(err)) end
+    end
+    if worldLoopTicks % 20 == 3 then
+        ok, err = pcall(syncArticy, view.peerMap ~= nil and view.peerMap == view.map)
+        if not ok then rare("articy", 30, "Articy sync: " .. tostring(err)) end
+    end
+    if worldLoopTicks % 40 == 17 then
+        ok, err = pcall(watchQuests)
+        if not ok then rare("quests", 60, "Quest watch: " .. tostring(err)) end
+    end
+    if worldLoopTicks % 10 == 7 then
+        ok, err = pcall(holdPuppets)
+        if not ok then rare("hold", 30, "Puppet hold: " .. tostring(err)) end
+    end
+    if worldLoopTicks % 30 == 13 then
+        ok, err = pcall(watchTargets)
+        if not ok then rare("targets", 30, "Target watch: " .. tostring(err)) end
+    end
+    ok, err = pcall(smoothWorld)
+    if not ok then log("World smooth: " .. tostring(err)) end
+end
+
+-- ------------------------------------------------------------------ HUD --
+-- A small text panel in the top-left corner: player count, fighters, hints and the latest event.
+-- Built from plain UMG classes at runtime, so it needs no game assets. Ctrl+H hides or shows it.
+local hud = { enabled = true, broken = false, widget = nil, text = nil, serial = 0, shown = nil }
+local events = { text = nil, untilTick = 0, tick = 0 }
+local presenceSeen = nil
+local online = false
+local peerWord = role == "Host" and "Друг" or "Хост"
+local eventTexts = {
+    joined = peerWord .. " подключился к кооперативу",
+    back = "Связь восстановлена: " .. peerWord:lower() .. " снова в игре",
+    lost = "Связь с игроком потеряна. Ждём переподключения...",
+    left = peerWord .. " вышел из игры",
+}
+
+local function showEvent(text)
+    events.text = text
+    events.untilTick = events.tick + 60 -- about 9 seconds at 150 ms per tick
+    log("Event: " .. text)
+end
+
+local function readPresence()
+    local text = read(paths.presence)
+    if not text then return end
+    local number, status, kind = text:match("^(%d+) (%a+) (%S+)")
+    if not number or number == presenceSeen then return end
+    presenceSeen = number
+    online = status == "online"
+    if eventTexts[kind] then showEvent(eventTexts[kind]) end
+end
+
+local function createHud()
+    local outer = FindFirstOf("GameInstance")
+    local userWidget = StaticFindObject("/Script/UMG.UserWidget")
+    local widgetTree = StaticFindObject("/Script/UMG.WidgetTree")
+    local textBlock = StaticFindObject("/Script/UMG.TextBlock")
+    if not outer or not outer:IsValid() or not userWidget or not userWidget:IsValid() then error("UMG classes not found") end
+    hud.serial = hud.serial + 1
+    local widget = StaticConstructObject(userWidget, outer, FName("PartisansCoopHud" .. hud.serial))
+    local tree = StaticConstructObject(widgetTree, widget, FName("PartisansCoopHudTree" .. hud.serial))
+    widget.WidgetTree = tree
+    local text = StaticConstructObject(textBlock, tree, FName("PartisansCoopHudText" .. hud.serial))
+    tree.RootWidget = text
+    pcall(function() text:SetColorAndOpacity({ SpecifiedColor = { R = 1, G = 0.88, B = 0.55, A = 1 }, ColorUseRule = 0 }) end)
+    pcall(function() text:SetShadowOffset({ X = 1.5, Y = 1.5 }) end)
+    pcall(function() text:SetShadowColorAndOpacity({ R = 0, G = 0, B = 0, A = 0.85 }) end)
+    widget:SetVisibility(3) -- HitTestInvisible: never takes mouse clicks from the game
+    text:SetVisibility(3)
+    widget:AddToViewport(1000)
+    pcall(function() widget:SetAlignmentInViewport({ X = 0, Y = 0 }) end)
+    pcall(function() widget:SetPositionInViewport({ X = 24, Y = 96 }, true) end)
+    pcall(function() widget:SetDesiredSizeInViewport({ X = 720, Y = 200 }) end)
+    hud.widget, hud.text, hud.shown = widget, text, nil
+    log("HUD created")
+end
+
+local function hudLines()
+    local mirror = coopMode == "mirror"
+    local lines = { string.format("Кооператив · игроков: %d/2 · %s", online and 2 or 1,
+        mirror and "у каждого свой отряд" or "вход в игру хоста") }
+    if role == "Host" then
+        local count = 0
+        for _ in pairs(assignment.fighters) do count = count + 1 end
+        lines[#lines + 1] = count > 0 and ("Другу передано бойцов: " .. count .. " · " .. hud.keys.handOver .. " добавить · " .. hud.keys.takeBack .. " забрать")
+            or ("Выдели бойцов и нажми " .. hud.keys.handOver .. ", чтобы передать их другу")
+    else
+        local state = read(paths.peerState)
+        local count = 0
+        if state then for _ in state:gmatch(" [1-6]:") do count = count + 1 end end
+        if count > 0 then
+            local picked = {}
+            for slot = 1, maxSlots do if chosen[slot] then picked[#picked + 1] = tostring(slot) end end
+            lines[#lines + 1] = "Бойцы хоста у тебя: " .. count .. " · приказ получают: " .. (#picked == 0 and "все" or table.concat(picked, ", "))
+            lines[#lines + 1] = hud.keys.move .. " идти · " .. hud.keys.addToRoute .. " в маршрут · 1–6 выбор, " ..
+                hud.keys.pickAll .. " все · " .. hud.keys.stop .. " стоп"
+        elseif not mirror then
+            lines[#lines + 1] = "Ждём, пока хост передаст тебе бойцов"
+        end
+    end
+    local w = view.stats
+    if mirror and view.peerMap and view.peerMap ~= view.map then
+        lines[#lines + 1] = string.format("У %s другая миссия (%s, у тебя %s). Начните одну и ту же миссию.",
+            role == "Host" and "друга" or "хоста", shortMap(view.peerMap), shortMap(view.map))
+    elseif mirror then
+        if w.squad > 0 then lines[#lines + 1] = (role == "Host" and "Отряд друга" or "Отряд хоста") .. " в твоей игре: " .. w.squad end
+        if role ~= "Host" and w.total - w.squad > 0 then
+            lines[#lines + 1] = string.format("Враги хоста: %d · у тебя %d (создано %d) · убиты %d · лишних скрыто %d",
+                w.total - w.squad, w.synced - w.squad, w.spawned, w.dead, w.hidden)
+        end
+    elseif role ~= "Host" and w.total > 0 then
+        lines[#lines + 1] = string.format("Мир хоста: %d персонажей · синхр. %d (создано у тебя %d) · движок %d · убиты %d · нет у тебя %d",
+            w.total, w.synced, w.spawned, w.engine, w.dead, w.missing)
+    end
+    if events.text and events.tick < events.untilTick then lines[#lines + 1] = "» " .. events.text end
+    return table.concat(lines, "\n")
+end
+
+local worldTicks = 0
+local missionTicks = 0
+local missionWorld
+local scannedWorld
+local function hudTick()
+    events.tick = events.tick + 1
+    if inMissionWorld() then
+        local world = helpers.GetWorld():GetAddress()
+        if world ~= missionWorld then
+            missionWorld, missionTicks = world, 0
+            hud.widget, hud.text, hud.shown = nil, nil, nil -- the old widget went with the old level
+        end
+        missionTicks = missionTicks + 1
+        if missionTicks >= 400 and scannedWorld ~= world and scan then
+            scannedWorld = world
+            local ok, err = pcall(scan, "auto")
+            if not ok then log("Scan failed: " .. tostring(err)) end
+        end
+    else
+        missionTicks = 0
+    end
+    readPresence()
+    if hud.broken or not inMissionWorld() then return end
+    if not hud.enabled then
+        if hud.widget and hud.widget:IsValid() then pcall(function() hud.widget:RemoveFromParent() end) end
+        hud.widget, hud.text = nil, nil
+        return
+    end
+    local shown = false
+    pcall(function() shown = hud.widget ~= nil and hud.widget:IsValid() and hud.widget:IsInViewport() == true end)
+    if not shown then
+        local ok, err = pcall(createHud)
+        if not ok then
+            hud.broken = true
+            log("HUD is unavailable, events go to UE4SS.log only: " .. tostring(err))
+            return
+        end
+    end
+    local content = hudLines()
+    if content ~= hud.shown then
+        hud.text:SetText(FText(content))
+        hud.shown = content
+    end
+end
+
+
+-- ----------------------------------------------------------------- scan --
+-- Reconnaissance for the next step (enemies, their visibility, objectives): writes what this PC's game has
+-- into LauncherData/Scan-<role>.txt. Runs once about a minute into a mission and again on the scan key.
+local scanPath = mailbox:gsub("/[^/]*$", "") .. "/Scan-" .. role .. ".txt"
+local interesting = { "health", "dead", "alive", "alert", "detect", "visib", "seen", "spot", "fog", "hidden",
+    "state", "team", "faction", "enemy", "target", "quest", "objective", "task", "goal", "mission", "complete", "progress",
+    "squad", "partisan", "member", "perception", "sense", "attack", "aggro", "combat", "battle", "selected", "player" }
+
+-- One value as text: an object by name, "none" for an empty reference, plain values as they are.
+local function itemText(item)
+    if item == nil then return "nil" end
+    local kind = type(item)
+    if kind == "number" or kind == "boolean" or kind == "string" then return tostring(item) end
+    local text
+    pcall(function()
+        if item.IsValid and not item:IsValid() then text = "none"; return end
+        if item.GetFName then text = item:GetFName():ToString() end
+    end)
+    if text then return text end
+    pcall(function() if item.ToString then text = item:ToString() end end)
+    return text or tostring(item)
+end
+
+-- An array: its size and the first elements. Each step is tried on its own and a failure is written out,
+-- so the next scan says why if this UE4SS build reads arrays differently.
+local function arrayText(raw)
+    local count, problem
+    local ok, value = pcall(function() return raw:GetArrayNum() end)
+    if ok and type(value) == "number" then count = value else
+        problem = "GetArrayNum: " .. tostring(value)
+        local okLength, length = pcall(function() return #raw end)
+        if okLength and type(length) == "number" then count = length end
+    end
+    local names = {}
+    if (count or 0) > 0 then
+        for index = 1, math.min(count, 7) do
+            local okItem, item = pcall(function() return raw[index] end)
+            if not okItem then problem = (problem and problem .. "; " or "") .. "index: " .. tostring(item); break end
+            names[#names + 1] = itemText(item)
+        end
+    end
+    if #names == 0 and count ~= 0 then
+        local okEach, err = pcall(function()
+            raw:ForEach(function(index, element)
+                if index > 7 then return true end
+                local got, item = pcall(function() return element:get() end)
+                names[#names + 1] = got and itemText(item) or ("get: " .. tostring(item))
+            end)
+        end)
+        if not okEach then problem = (problem and problem .. "; " or "") .. "ForEach: " .. tostring(err) end
+    end
+    return string.format("%s [%s]%s", count and tostring(count) or "?", table.concat(names, ", "),
+        problem and (" (" .. problem .. ")") or "")
+end
+
+local function mapText(raw)
+    local keys, count = {}, 0
+    local ok, err = pcall(function()
+        raw:ForEach(function(key, value)
+            count = count + 1
+            if count <= 7 then
+                local okKey, item = pcall(function() return key:get() end)
+                local okValue, other = pcall(function() return value:get() end)
+                keys[#keys + 1] = (okKey and itemText(item) or "?") .. "=" .. (okValue and itemText(other) or "?")
+            end
+        end)
+    end)
+    return string.format("%d {%s}%s", count, table.concat(keys, ", "), ok and "" or (" (ForEach: " .. tostring(err) .. ")"))
+end
+
+-- A struct: its first fields with plain values (team data, target data).
+local function structText(raw, property)
+    local fields = {}
+    pcall(function()
+        property:GetStruct():ForEachProperty(function(field)
+            if #fields >= 8 then return true end
+            local name = field:GetFName():ToString()
+            local got, value = pcall(function() return raw[name] end)
+            fields[#fields + 1] = (name:gsub("_%d+_%x+$", "")) .. "=" .. (got and itemText(value) or "?")
+        end)
+    end)
+    return #fields > 0 and ("{" .. table.concat(fields, ", ") .. "}") or nil
+end
+
+local function valueText(object, name, property, kindName)
+    local ok, raw = pcall(function() return object[name] end)
+    if not ok then return "read error: " .. tostring(raw) end
+    if raw == nil then return "nil" end
+    local kind = type(raw)
+    if kind == "number" or kind == "boolean" or kind == "string" then return tostring(raw) end
+    if kindName == "ArrayProperty" then return arrayText(raw) end
+    if kindName == "MapProperty" or kindName == "SetProperty" then return mapText(raw) end
+    if kindName == "StructProperty" then
+        local text = structText(raw, property)
+        if text then return text end
+    end
+    local text
+    pcall(function()
+        if raw.IsValid and not raw:IsValid() then text = "none"
+        elseif raw.GetFullName then text = raw:GetFullName()
+        elseif raw.ToString then text = raw:ToString() end
+    end)
+    return text or itemText(raw)
+end
+
+local function propertyLines(object, limit, everything)
+    local lines = {}
+    local ok, class = pcall(function() return object:GetClass() end)
+    if not ok or not class then return lines end
+    while class and class:IsValid() and #lines < limit do
+        local className = class:GetFName():ToString()
+        pcall(function()
+            class:ForEachProperty(function(property)
+                if #lines >= limit then return true end
+                local name = property:GetFName():ToString()
+                local lower = name:lower()
+                for _, word in ipairs(everything and { "" } or interesting) do
+                    if lower:find(word, 1, true) then
+                        local kindName = "?"
+                        pcall(function() kindName = property:GetClass():GetFName():ToString() end)
+                        local okValue, value = pcall(valueText, object, name, property, kindName)
+                        lines[#lines + 1] = string.format("      %s.%s [%s] = %s", className, name, kindName,
+                            okValue and value or ("error: " .. tostring(value)))
+                        break
+                    end
+                end
+            end)
+        end)
+        local nextOk, super = pcall(function() return class:GetSuperStruct() end)
+        if not nextOk or not super or not super:IsValid() or super:GetFullName():find("/Script/", 1, true) then break end
+        class = super
+    end
+    return lines
+end
+
+-- Functions that look like interaction, dialogs, quests or death: what player 2 will forward to the host.
+local functionWords = { "interact", "dialog", "talk", "quest", "task", "objective", "use", "pickup", "loot",
+    "die", "death", "dead", "kill", "damage", "alert", "detect", "door", "open",
+    "target", "attack", "shoot", "fire", "aim", "team", "percept", "sense", "squad", "select", "partisan", "enemy" }
+local function functionLines(object, limit)
+    local lines = {}
+    local ok, class = pcall(function() return object:GetClass() end)
+    while ok and class and class:IsValid() and #lines < limit do
+        local owner = class:GetFName():ToString()
+        pcall(function()
+            class:ForEachFunction(function(fn)
+                if #lines >= limit then return true end
+                local name = fn:GetFName():ToString()
+                local lower = name:lower()
+                for _, word in ipairs(functionWords) do
+                    if lower:find(word, 1, true) then lines[#lines + 1] = "      fn " .. owner .. ":" .. name; break end
+                end
+            end)
+        end)
+        local nextOk, super = pcall(function() return class:GetSuperStruct() end)
+        if not nextOk or not super or not super:IsValid() or super:GetFullName():find("/Script/", 1, true) then break end
+        class = super
+    end
+    return lines
+end
+
+function scan(reason)
+    local out = { "Partisans co-op scan · role " .. role .. " · " .. reason .. " · " .. os.date("%Y-%m-%d %H:%M:%S") }
+    local world = helpers.GetWorld()
+    out[#out + 1] = "World: " .. (world and world:IsValid() and world:GetFullName() or "<none>")
+    local controllers = FindAllOf("PlayerController") or {}
+    out[#out + 1] = "PlayerControllers: " .. #controllers
+    for _, controller in ipairs(controllers) do out[#out + 1] = "  " .. controller:GetFullName() end
+
+    local byClass, order = {}, {}
+    for _, actor in ipairs(FindAllOf("Character") or {}) do
+        if actor:IsValid() then
+            local className = actor:GetClass():GetFName():ToString()
+            if not byClass[className] then byClass[className] = {}; order[#order + 1] = className end
+            local list = byClass[className]
+            list[#list + 1] = actor
+        end
+    end
+    table.sort(order)
+    out[#out + 1] = ""
+    out[#out + 1] = "Characters by class (" .. #order .. " classes):"
+    for _, className in ipairs(order) do
+        local list = byClass[className]
+        out[#out + 1] = string.format("  %s × %d", className, #list)
+        for index, actor in ipairs(list) do
+            if index > 40 then out[#out + 1] = "    ..."; break end
+            local position = actor:K2_GetActorLocation()
+            local hidden = "?"
+            pcall(function() hidden = tostring(actor.bHidden) end)
+            local role = "?"
+            pcall(function() role = tostring(actor.Role) .. "/" .. tostring(actor.RemoteRole) end)
+            out[#out + 1] = string.format("    %s  at %d %d %d  hidden=%s role=%s", actor:GetFullName():match("%S+$") or "?",
+                math.floor(position.X), math.floor(position.Y), math.floor(position.Z), hidden, role)
+        end
+        for _, line in ipairs(propertyLines(list[1], 60)) do out[#out + 1] = line end
+        for _, line in ipairs(functionLines(list[1], 60)) do out[#out + 1] = line end
+    end
+
+    -- Combat: who every enemy is after right now, and how the fighters (own ones and the other player's
+    -- copies) are set up. The first enemy lists every key of its behaviour tree blackboard.
+    out[#out + 1] = ""
+    out[#out + 1] = "Combat (fighters and their controllers; who each enemy is after):"
+    local firstOwn, firstCopy
+    pcall(function()
+        for _, actor in ipairs(FindAllOf("Character") or {}) do
+            if actor:IsValid() and isPartisan(actor) then
+                local name = fname(actor) or "?"
+                if view.copySource[name] then firstCopy = firstCopy or actor else firstOwn = firstOwn or actor end
+                local controller, player, activity, typeState, hidden = "none", "?", "?", "?", "?"
+                pcall(function()
+                    local c = actor.Controller
+                    if c and c:IsValid() then
+                        controller = "?"
+                        controller = c:GetClass():GetFName():ToString() .. " " .. (fname(c) or "?")
+                    end
+                end)
+                pcall(function() player = tostring(actor:IsPlayerControlled()) end)
+                pcall(function() activity = tostring(actor.PartisanActivityState) end)
+                pcall(function() typeState = tostring(actor.TypeState) end)
+                pcall(function() hidden = tostring(actor.bHidden) end)
+                out[#out + 1] = string.format("  P %s  controller=%s player=%s activity=%s type=%s hidden=%s",
+                    whoseName(name), controller, player, activity, typeState, hidden)
+            end
+        end
+        local shown = 0
+        for _, actor in ipairs(FindAllOf("Character") or {}) do
+            if shown < 80 and actor:IsValid() and isEnemy(actor) then
+                shown = shown + 1
+                local name = fname(actor) or "?"
+                local typeState, hidden = "?", "?"
+                pcall(function() typeState = tostring(actor.TypeState) end)
+                pcall(function() hidden = tostring(actor.bHidden) end)
+                out[#out + 1] = string.format("  E %s type=%s hidden=%s %s", name, typeState, hidden, targetText(actor, shown == 1))
+            end
+        end
+    end)
+
+    out[#out + 1] = ""
+    out[#out + 1] = "Game mode, game state and objective-like objects:"
+    local seen, count = {}, 0
+    local function describe(object, everything)
+        if count >= 160 or not object or not object:IsValid() then return end
+        local name = object:GetFullName()
+        if seen[name] or name:find("Default__", 1, true) then return end
+        seen[name] = true
+        count = count + 1
+        out[#out + 1] = "  " .. name
+        for _, line in ipairs(propertyLines(object, everything and 80 or 50, everything)) do out[#out + 1] = line end
+        for _, line in ipairs(functionLines(object, 50)) do out[#out + 1] = line end
+    end
+    for _, className in ipairs({ "GameModeBase", "GameStateBase", "PlayerState", "PlayerController" }) do
+        for _, object in ipairs(FindAllOf(className) or {}) do describe(object) end
+    end
+    -- Quest keepers with every property: what a quest step is made of, and what to share.
+    pcall(function()
+        local shown = 0
+        gameState().QuestKeepers:ForEach(function(_, element)
+            shown = shown + 1
+            if shown > 12 then return true end
+            describe(element:get(), true)
+        end)
+    end)
+    -- Articy global variables: how many, and the first ones with their values.
+    pcall(function()
+        local globals = findGlobals()
+        out[#out + 1] = "  Articy global variables: " .. (globals and globals:GetFullName() or "not found")
+        if globals then
+            local vars, names = loadVariables(globals)
+            out[#out + 1] = "    " .. #names .. " variables"
+            for index, full in ipairs(names) do
+                if index > 80 then out[#out + 1] = "    ..."; break end
+                out[#out + 1] = "    " .. full .. " = " .. tostring(readVariable(vars[full]))
+            end
+        end
+    end)
+    -- How an enemy picks its targets: the AI controller of one living enemy, its components and team mind.
+    for _, actor in ipairs(FindAllOf("Character") or {}) do
+        if actor:IsValid() and isEnemy(actor) and not view.hiddenByUs[fname(actor) or ""] then
+            pcall(function() describe(actor.Controller) end)
+            pcall(function() describe(actor.Comp_EnemyTargetDetector) end)
+            pcall(function() describe(actor.BP_AbsoluteDetectionComponent) end)
+            pcall(function() describe(actor.BP_TeamableCharacter) end)
+            pcall(function() describe(actor.TeamMind) end)
+            break
+        end
+    end
+    -- A fighter of this player and a copy of the other player's one, side by side: controllers and components.
+    for _, actor in pairs({ own = firstOwn, copy = firstCopy }) do
+        pcall(function() describe(actor.Controller) end)
+        pcall(function() describe(actor.BP_FogOfWarAffectComponent) end)
+    end
+    -- Our own copies of the other player's fighters, as this game sees them.
+    for localName in pairs(view.copySource) do
+        pcall(function()
+            for _, actor in ipairs(FindAllOf("Character") or {}) do
+                if fname(actor) == localName then describe(actor); break end
+            end
+        end)
+    end
+    pcall(function()
+        ForEachUObject(function(object)
+            if count >= 160 then return end
+            local ok, className = pcall(function() return object:GetClass():GetFName():ToString() end)
+            if ok and className and (className:find("Quest") or className:find("Objective") or className:find("Mission")
+                or className:find("Task") or className:find("Goal") or className:find("Interact") or className:find("Dialog")) and not className:find("Widget") then
+                describe(object)
+            end
+        end)
+    end)
+
+    local file = io.open(scanPath, "wb")
+    if file then
+        file:write(table.concat(out, "\r\n"))
+        file:close()
+        log("Scan written to " .. scanPath)
+        if showEvent then showEvent("Разведка записана в LauncherData\\Scan-" .. role .. ".txt") end
+    else
+        log("Could not write " .. scanPath)
+    end
+end
+
+-- ----------------------------------------------------------------- start --
+local function bindControl(spec, callback)
+    local key = Key[spec[1]]
+    if not key then log("Unknown key in controls: " .. tostring(spec[1])); return end
+    local modifiers = {}
+    for index = 2, #spec do
+        if ModifierKey[spec[index]] then modifiers[#modifiers + 1] = ModifierKey[spec[index]] end
+    end
+    bind(key, callback, modifiers)
+end
+local function keyName(spec)
+    local names = { RIGHT_MOUSE_BUTTON = "ПКМ", DEL = "Delete", ZERO = "0", SHIFT = "Shift", CONTROL = "Ctrl", ALT = "Alt" }
+    local parts = {}
+    for index = #spec, 1, -1 do parts[#parts + 1] = names[spec[index]] or spec[index] end
+    return table.concat(parts, "+")
+end
+hud.keys = {
+    handOver = keyName(controls.handOver), takeBack = keyName(controls.takeBack), move = keyName(controls.move),
+    addToRoute = keyName(controls.addToRoute), stop = keyName(controls.stop), pickAll = keyName(controls.pickAll),
+}
+-- The bridge folder must be reachable: Lua opens files through the ANSI C runtime and fails on non-ASCII paths.
+local probeOk = pcall(write, mailbox .. "/lua-probe.txt", "ok", true)
+if not probeOk then
+    log("Cannot write to the bridge folder " .. mailbox .. ". A folder name with non-ASCII letters breaks Lua file access.")
+    showEvent("Мод не может открыть папку моста. Переименуй папку Coop латиницей и запусти заново.")
+    events.untilTick = math.huge
+end
+bindControl(controls.hud, function() hud.enabled = not hud.enabled end)
+bindControl(controls.scan, function() scan("manual") end)
+if role == "Host" then
+    bindControl(controls.handOver, handOverSelected)
+    bindControl(controls.takeBack, releaseFighters)
+    LoopInGameThreadWithDelay(150, function()
+        local ok, err = pcall(hostTick)
+        if not ok then log(tostring(err)) end
+        ok, err = pcall(hudTick)
+        if not ok then log(tostring(err)) end
+    end)
+    LoopInGameThreadWithDelay(50, worldLoop)
+    log("Loaded 1.6.0 (" .. coopMode .. "). F5 hands the selected fighters to player 2 (up to 6). F6 takes them back.")
+elseif role == "Client" then
+    bindControl(controls.move, function() moveToCursor(false) end)
+    bindControl(controls.addToRoute, function() moveToCursor(true) end)
+    bindControl(controls.stop, function() if inMission() and hostState() then send("X:" .. slotText()) end end)
+    for slot = 1, maxSlots do
+        if controls.pick[slot] then bindControl({ controls.pick[slot] }, function() toggle(slot) end) end
+    end
+    bindControl(controls.pickAll, function() chosen = {}; log("Player 2 orders all handed-over fighters.") end)
+    LoopInGameThreadWithDelay(150, function()
+        local count = 0
+        local state = read(paths.peerState)
+        if state then for _ in state:gmatch(" [1-6]:") do count = count + 1 end end
+        if count ~= (hud.fighters or 0) then
+            if count > (hud.fighters or 0) then showEvent("Хост передал тебе бойцов: " .. count)
+            elseif count == 0 then showEvent("Хост забрал всех бойцов")
+            else showEvent("Хост забрал часть бойцов, осталось: " .. count) end
+            hud.fighters = count
+        end
+        local ok, err = pcall(hudTick)
+        if not ok then log(tostring(err)) end
+    end)
+    LoopInGameThreadWithDelay(50, worldLoop)
+    log("Loaded 1.6.0 (" .. coopMode .. "). Right click sends fighters to the cursor, Shift+right click adds to the route, 1..6 pick fighters, 0 picks all, Delete stops.")
+else
+    error("Unknown second-fighter role")
+end

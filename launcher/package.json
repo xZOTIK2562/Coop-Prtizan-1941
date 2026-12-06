@@ -1,0 +1,82 @@
+{
+  "name": "partisans-1941-launcher",
+  "version": "1.6.0",
+  "private": true,
+  "dependencies": {
+    "electron-store": "^11.0.2",
+    "electron-updater": "^6.8.11",
+    "koffi": "3.4.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "semver": "7.8.6",
+    "steamworks.js": "^0.4.0",
+    "yaml": "2.9.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/node": "^22.20.7",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@types/semver": "7.8.0",
+    "electron": "^38.8.6",
+    "electron-builder": "26.18.0",
+    "resedit": "^2.0.3",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^5.9.3",
+    "vite": "^7.3.8"
+  },
+  "description": "Неофициальный лаунчер кооперативного фан-проекта Partisans 1941",
+  "author": "Partisans 1941 Fan Project",
+  "main": "dist-desktop/main.mjs",
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.desktop.json && vite build && node scripts/write-update-catalog.mjs",
+    "release-manifest": "node scripts/make-release-manifest.mjs",
+    "start": "electron .",
+    "demo": "electron . --mock",
+    "smoke": "electron . --mock --smoke",
+    "dist": "npm run build && electron-builder --win --x64"
+  },
+  "build": {
+    "appId": "org.partisans1941.fancoop",
+    "productName": "Партизаны 1941",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-desktop/**/*",
+      "package.json"
+    ],
+    "asarUnpack": [
+      "node_modules/steamworks.js/**/*",
+      "node_modules/@koromix/koffi-win32-x64/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "dist-updates/latest.yml",
+        "to": "latest.yml"
+      }
+    ],
+    "npmRebuild": false,
+    "win": {
+      "icon": "build/icon.ico",
+      "signAndEditExecutable": false,
+      "target": [
+        "nsis",
+        "portable"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "artifactName": "Партизаны 1941 Setup ${version}.exe"
+    },
+    "portable": {
+      "artifactName": "Партизаны 1941.exe",
+      "unpackDirName": true
+    },
+    "afterPack": "scripts/set-exe-icon.cjs"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "compilerOptions": {
+    "target": "ES2022", "module": "NodeNext", "moduleResolution": "NodeNext",
+    "rootDir": "desktop", "outDir": "dist-desktop", "strict": true, "skipLibCheck": true
+  },
+  "include": ["desktop/**/*"]
+}

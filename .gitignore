@@ -1,0 +1,15 @@
+# launcher build output
+launcher/node_modules/
+launcher/dist/
+launcher/dist-desktop/
+launcher/dist-updates/
+launcher/release/
+
+# mod build output and local data
+coop/Bridge/
+coop/LauncherData/
+bin/
+obj/
+
+*.zip
+*.log
