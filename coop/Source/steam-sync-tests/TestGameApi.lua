@@ -914,32 +914,95 @@ files["test/peer-world.txt"] = screenSide:format(3, 3, 6)
 runWorld(20)
 assert(#restarts == 1, "the host's restart not followed without a death screen here")
 FindFirstOf = findBeforeScreen
--- 1.8.1, mirror mode: no handover. F5 and F6 stay the game's (F5 is its quick save), the host's world never says
--- the squad is shared, and player 2 keeps its own squad even when an older host sends a shared squad.
+-- 1.8.1, mirror mode: no handover by key. F5 and F6 stay the game's (F5 is its quick save). 1.9.1: the squad is one,
+-- the host's, by itself: once the two games are paired, every fighter of the host's that is in the mission is
+-- handed to player 2 too, and one that joins later as well; a fighter waiting at the camp is not.
+do
 reset(); printed = {}
 local keptZorin = character("BP_Partisan_Zorin_C_11", 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" }, 0, 0)
-characters = { keptZorin }
+keptZorin.AddNewAction = function(_, _, _, keys) keptZorin.goal = keys.Location_6_561909B34832DD558DB389AC6602BA9A end
+keptZorin.ClearActionQueue = function() keptZorin.goal = nil end
+local campFetisov = character("BP_Partisan_Fetisov_C_15", 3, { "BP_Partisan_Fetisov_C", "BP_Partisan_C" }, 50, 0,
+    { PartisanActivityState = 1 })
+characters = { keptZorin, campFetisov }
 copies = {}
 controller.SelectedPartisans = { keptZorin }
 start("Host", "mirror")
 assert(callbacks.F5 == nil and callbacks.F6 == nil, "F5/F6 still hand fighters over in mirror mode")
-assert(logged("Loaded 1%.9%.0 %(mirror%)%. Each player leads their own squad"), "mirror load line")
+assert(logged("Loaded 1%.9%.1 %(mirror%)%. One squad, the host's"), "mirror load line")
 runWorld(12)
-assert(not files["test/world.txt"]:find("\nY shared", 1, true), files["test/world.txt"])
+assert(not files["test/world.txt"]:find("\nY shared", 1, true), "the squad shared before the games are paired: " .. files["test/world.txt"])
 ticks[1]()
-assert(hudText:find("у каждого свой отряд", 1, true) and not hudText:find("передать их другу", 1, true), hudText)
+assert(hudText:find("отряд станет общим после сверки", 1, true) and not hudText:find("передать их другу", 1, true), hudText)
+callbacks.RMB()
+assert(not logged("Conflict: the host gave its own order"), "the host's order to its own fighter reported before the squad is shared")
+local olderGuest = "M ?\nC BP_Partisan_Sanek_C /Game/Chars/BP_Partisan_Sanek.BP_Partisan_Sanek_C\nS 4300 1\n" ..
+    "P Cl_Sanek 50 50 0 0 1 -1 BP_Partisan_Sanek_C"
+files["test/peer-world.txt"] = olderGuest
+runWorld(12)
+pairWorlds()
+runWorld(20)
+-- Player 2's mod is older than 1.9.1 (it does not say "Y follow"): it would keep its own squad, so nothing is shared.
+assert(not files["test/world.txt"]:find("\nY shared", 1, true) and logged("does not say it follows the host's squad"), files["test/world.txt"])
+files["test/peer-world.txt"] = olderGuest .. "\nY follow"
+runWorld(20)
+local commonWorld = files["test/world.txt"]
+assert(commonWorld:find("\nY shared 1", 1, true) and commonWorld:find("\nO 1 BP_Partisan_Zorin_C_11", 1, true)
+    and not commonWorld:find("\nO %d BP_Partisan_Fetisov") and not commonWorld:find("\nO 2 ", 1, true), commonWorld)
+assert(logged("Common squad: player 2 orders the host's fighters too: 1 BP_Partisan_Zorin_C_11%s*$"), "the common squad not logged")
+assert(#copies == 0 or copies[1].destroyed, "player 2's own squad still copied in the common squad")
+ticks[1]()
+assert(files["test/state.txt"]:match("^1 1:0:0:0$"), tostring(files["test/state.txt"]))
+assert(hudText:find("общий отряд хоста", 1, true) and hudText:find("Друг тоже командует бойцами: 1", 1, true), hudText)
+-- The host orders its fighter as before: nothing to report while player 2 has no order running for it.
+callbacks.RMB()
+assert(not logged("Conflict: the host gave its own order"), "the host's own order reported in the common squad")
+assert(submit(1, 1, "M:1:2000:0:0") == "deadbeef 1 submitted" and keptZorin.goal and keptZorin.goal.X == 2000,
+    "player 2's order to the host's fighter not run")
+callbacks.RMB()
+assert(logged("Order 1: replaced by the host's own order") and logged("Conflict: the host gave its own order to handed%-over Zorin"),
+    "the host's order over player 2's not reported")
+-- A fighter that joins the mission later is shared too.
+local lateNikitin = character("BP_Partisan_Nikitin_C_16", 3, { "BP_Partisan_Nikitin_C", "BP_Partisan_C" }, 80, 0,
+    { PartisanActivityState = 0 })
+characters[#characters + 1] = lateNikitin
+runWorld(20)
+assert(files["test/world.txt"]:find("\nY shared 2", 1, true) and files["test/world.txt"]:find("\nO 2 BP_Partisan_Nikitin_C_16", 1, true), files["test/world.txt"])
+assert(logged("Common squad: player 2 orders the host's fighters too: 2 BP_Partisan_Nikitin_C_16%s*$"), "the late fighter not logged")
+-- Player 2: own fighters follow the host's (no copy of them, not sent as a squad of its own), and the right
+-- click orders the host's fighter that our own one follows.
 reset(); printed = {}
 local guestZorin = character("BP_Partisan_Zorin_C_12", 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" }, 600, 100)
+guestZorin.Controller.MoveToLocation = function(_, dest) guestZorin.walkTo = dest end
+guestZorin.bIsCrouched = false
+guestZorin.Crouch = function(self) self.bIsCrouched = true end
+guestZorin.UnCrouch = function(self) self.bIsCrouched = false end
 characters = { guestZorin }
 copies = {}
 start("Client", "mirror")
+runWorld(6)
+assert(files["test/world.txt"]:find("\nP BP_Partisan_Zorin_C_12 ", 1, true) and files["test/world.txt"]:find("\nY follow", 1, true),
+    "own squad or the follow line not sent before the squad is shared: " .. files["test/world.txt"])
 files["test/peer-world.txt"] = "M ?\nC BP_Partisan_Zorin_C /Game/Chars/BP_Partisan_Zorin.BP_Partisan_Zorin_C\nS 4100 1\n" ..
-    "P H_Zorin_1 100 100 0 0 1 -1 BP_Partisan_Zorin_C\nY shared 3\nO 1 H_Zorin_1"
+    "P H_Zorin_1 100 100 0 0 1 -1 BP_Partisan_Zorin_C\nT H_Zorin_1 1 0 0 0 0 0 - -\nY shared 3\nO 1 H_Zorin_1"
 runWorld(30)
+-- Not before the two worlds are paired: right after a restart the host's game may still send its old world.
+assert(not logged("own fighters now follow") and not guestZorin.stopped, "the host's squad followed before the pairing")
 pairWorlds()
-assert(#copies == 1 and not guestZorin.stopped, "an older host's shared squad was followed")
-assert(files["test/world.txt"]:find("\nP BP_Partisan_Zorin_C_12 ", 1, true), "own squad not sent: " .. files["test/world.txt"])
-assert(not logged("own fighters now follow"), "shared squad started on player 2")
+assert(#copies == 0 and guestZorin.stopped, "own Zorin does not follow the host's")
+assert(guestZorin.bIsCrouched == true, "own Zorin does not crouch with the host's Zorin it follows")
+assert(guestZorin.walkTo and guestZorin.walkTo.X == 100, "own Zorin does not walk after the host's")
+assert(not files["test/world.txt"]:find("\nP ", 1, true), "own squad still sent in the common squad: " .. files["test/world.txt"])
+assert(logged("own fighters now follow the host's fighters") and logged("Own BP_Partisan_Zorin_C_12 now follows the host's H_Zorin_1"),
+    "the common squad not logged on player 2")
+ticks[1]()
+assert(hudText:find("общий отряд хоста", 1, true) and hudText:find("Отряд общий: ждём бойцов хоста", 1, true), hudText)
+files["test/peer-state.txt"] = "Host state cafe 3 1:100:100:0"
+controller.SelectedPartisans = { guestZorin }
+callbacks.RMB()
+assert(files["test/outgoing.txt"] == "cafe 3 M:1:5000:-301:12", tostring(files["test/outgoing.txt"]))
+files["test/outgoing.txt"] = nil
+end
 
 -- 1.8.1: a fighter's pose goes with its position, and the copy in the other game takes it. In 1.8.0 player 2's
 -- Zorin hid behind a crate while its copy in the host's game stood upright on the other side and was spotted.
@@ -1185,6 +1248,55 @@ assert(#looks >= 2 and #looks <= 6, "the look is not kept or is set on every tic
 assert(focusCleared >= 1, "the copy of the host's enemy kept its focus")
 assert(#oldLooks == 0, "an enemy line without a look turned the copy")
 assert(logged("Guard_L faces 45 here and 90 in the other game %(looks %-120 there%) for 2 s: something here turns it back"), "a body turned away not logged")
+
+-- 1.9.1: the cone of vision is a component of its own (BP_Enemy_C.ViewCone), which the game turns by itself while
+-- a guard looks around. The host sends where the cone points (yaw and pitch); player 2's copy stops turning its cone
+-- by itself and turns it the same way, also when the copy has no controller left.
+reset(); printed = {}
+local function viewCone(yaw, pitch)
+    local cone = { IsValid = function() return true end, IsViewConeRotBySensor = true, rotation = { Pitch = pitch, Yaw = yaw, Roll = 0 }, sets = 0 }
+    cone.K2_GetComponentRotation = function(self) return self.rotation end
+    cone.K2_SetWorldRotation = function(self, rotation) self.rotation = { Pitch = rotation.Pitch, Yaw = rotation.Yaw, Roll = 0 }; self.sets = self.sets + 1 end
+    return cone
+end
+local coneGuard = character("Guard_C", 3, { "BP_Enemy_C" }, 0, 0)
+coneGuard.Controller.GetControlRotation = function() return { Pitch = 0, Yaw = -120, Roll = 0 } end
+coneGuard.ViewCone = viewCone(75.4, -10.2)
+characters = { coneGuard }
+start("Host", "mirror")
+runWorld(6)
+assert(files["test/world.txt"]:find("\nE Guard_C 0 0 0 45 1 %-1 BP_Enemy_C 75 %-10\n"), files["test/world.txt"])
+assert(logged("Enemy Guard_C: its cone looks at 75 %(pitch %-10%), its controller at %-120, its body at 45 %(cone turned by sensor: true%)"), "cone and controller looking apart not logged")
+reset(); printed = {}
+local coneLooks = {}
+local conePuppet = character("Guard_C", 3, { "BP_Enemy_C" }, 500, 500)
+conePuppet.Controller = lookController(coneLooks)
+conePuppet.ViewCone = viewCone(0, 0)
+local bareCone = character("Guard_D", 3, { "BP_Enemy_C" }, 900, 900) -- its controller was removed (see holdPuppet)
+bareCone.Controller = nil
+bareCone.ViewCone = viewCone(0, 0)
+characters = { character("BP_Partisan_Zorin_C_41", 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" }, 0, 0), conePuppet, bareCone }
+copies = {}
+start("Client", "mirror")
+local coneWorld = "M ?\nC BP_Enemy_C /Game/Chars/BP_Enemy.BP_Enemy_C\nS 6200 1\n" ..
+    "E Guard_C 500 500 0 45 1 -1 BP_Enemy_C %d -10\nE Guard_D 900 900 0 45 1 -1 BP_Enemy_C 30"
+files["test/peer-world.txt"] = coneWorld:format(75)
+runWorld(20)
+pairWorlds()
+runWorld(30)
+assert(conePuppet.ViewCone.IsViewConeRotBySensor == false, "the copy's cone still turns by itself")
+assert(conePuppet.ViewCone.rotation.Yaw == 75 and conePuppet.ViewCone.rotation.Pitch == -10, "the copy's cone does not point where the host's one points")
+assert(coneLooks[#coneLooks] == 75, "the copy's controller does not look where the host's cone looks")
+assert(bareCone.ViewCone.rotation.Yaw == 30 and bareCone.ViewCone.rotation.Pitch == 0, "a copy without a controller keeps its cone where it was")
+local coneSets = conePuppet.ViewCone.sets
+files["test/peer-world.txt"] = coneWorld:format(-60) -- the host's guard looks around
+runWorld(12)
+assert(conePuppet.ViewCone.rotation.Yaw == -60, "the copy's cone does not follow the host's guard looking around")
+assert(conePuppet.ViewCone.sets <= coneSets + 2, "the cone is set on every tick: " .. (conePuppet.ViewCone.sets - coneSets))
+conePuppet.ViewCone.rotation = { Pitch = 0, Yaw = 170, Roll = 0 } -- something here turns it away
+runWorld(30)
+assert(conePuppet.ViewCone.rotation.Yaw == -60, "a cone turned away here is not turned back")
+assert(logged("Copy Guard_C: its cone turned to 170 here after it was set to %-60: something here turns it"), "a cone turned away here is not logged")
 
 -- 1.8.3: the fog of war. A copy of the other player's fighter has no fog timer (the game starts it for its own
 -- squad only): the fighter class's fog check runs on the copy every 0.2 s. A function that takes values, or one
@@ -1485,6 +1597,16 @@ runWorld(12)
 assert(woundedCopy.Attributes.Attributes.CurrentHealth == 120, "the copy did not take the health: " .. woundedCopy.Attributes.Attributes.CurrentHealth)
 assert(logged("Copy BP_Partisan_Sanek_C_2147300000 takes the health of the other player's fighter: 300 %-> 120"), "copy health not logged")
 assert(not logged("takes its pose: speed"), "a health change was logged as a pose change")
+-- 1.9.1: the copy is hit here. Until the real fighter there has taken the same hit, the other game still sends the
+-- old health: the copy keeps what it has left for 3 s (1.9.0 logs: "25 -> 70" right after the hit), then follows again.
+woundedCopy.Attributes.Attributes.CurrentHealth = 90
+hooks[partisanHook]({ get = function() return woundedCopy end }, { get = function() return 30 end })
+runWorld(12)
+assert(woundedCopy.Attributes.Attributes.CurrentHealth == 90, "the copy healed back right after a hit: " .. woundedCopy.Attributes.Attributes.CurrentHealth)
+assert(files["test/world.txt"]:find("\nH %d+ Cl_Sanek 30%.0"), "the hit on the copy not sent: " .. files["test/world.txt"])
+fakeNow = fakeNow + 4
+runWorld(12)
+assert(woundedCopy.Attributes.Attributes.CurrentHealth == 120, "the copy kept its health after the hold: " .. woundedCopy.Attributes.Attributes.CurrentHealth)
 files["test/peer-world.txt"] = wounded:format("0")
 runWorld(12)
 assert(woundedCopy.Attributes.Attributes.CurrentHealth == 120, "a dead fighter's 0 was taken by its copy")
@@ -1499,4 +1621,4 @@ statics.BeginDeferredActorSpawnFromClass = spawnBeforeHealth
 print = realPrint
 
 os.time, FindFirstOf, FindAllOf = realTime, findFirst, findAllBefore
-print("PASS Lua game API boundary: hand over several fighters (join mode), point and step orders, groups, stale and released assignments, client keys, own squads in mirror mode, copy poses and stuck copies, world pairing after loads, copy holds, story replay, enemy look, fog of war for copies, doors, shared pause, fighters' health")
+print("PASS Lua game API boundary: hand over several fighters (join mode), point and step orders, groups, stale and released assignments, client keys, own squads in mirror mode, copy poses and stuck copies, world pairing after loads, copy holds, story replay, enemy look, fog of war for copies, doors, shared pause, fighters' health, enemy cones, common squad, health hold after a hit")

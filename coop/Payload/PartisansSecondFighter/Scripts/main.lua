@@ -68,6 +68,11 @@ local share = {
     doors       = true,   -- a door opened in one game opens in the other
     pause       = true,   -- the tactical pause is shared: a pause set or lifted in one game is set or lifted in the other
     health      = true,   -- a copy of the other player's fighter has that fighter's health
+    -- 1.9.1 (players, 7 December: "not each their own squad"): one squad, the host's. Once the two games are paired
+    -- in a mission, every fighter of the host's squad in the mission is player 2's too, without a key: both players
+    -- order any of them (player 2's orders run in the host's game, the last order wins), and player 2's own fighters
+    -- follow the host's. Off: each player leads their own squad, as in 1.8.1-1.9.0.
+    commonSquad = true,
     -- F5 hands the host's selected fighters to player 2 (one shared squad, the host's). Off since 1.8.1: each player
     -- leads their own squad, and F5 is only the game's quick save. The join mode always hands fighters over.
     squad       = false,
@@ -83,6 +88,8 @@ if coopMode ~= "join" then coopMode = "mirror" end
 local shared = { on = false, owners = {}, generation = nil, logged = {} }
 -- F5/F6 hand fighters over in the join mode, and in mirror mode only with share.squad.
 function shared.handsOver() return coopMode == "join" or share.squad end
+-- One squad in mirror mode: by a key (share.squad, 1.8.0) or by itself (share.commonSquad, 1.9.1).
+function shared.allowed() return share.squad or share.commonSquad end
 -- Sync checks (see the sync check section): filled in there, asked for earlier (alert, death, handover).
 local checks = { number = 0, lastSecond = 0, wanted = nil, wantedAt = 0, described = false, health = {}, speed = nil }
 
@@ -397,7 +404,7 @@ function orderBook.hostOrder()
     local controller = partisanController()
     if not controller then return end
     local selection = controller.SelectedPartisans
-    local names = {}
+    local names, replaced = {}, 0
     for index = 1, #selection do
         local actor = selection[index]
         local full = actor and actor:IsValid() and actor:GetFullName()
@@ -406,15 +413,20 @@ function orderBook.hostOrder()
                 names[#names + 1] = orderBook.short(actor)
                 local watch = orderBook.watch[slot]
                 if watch then
+                    replaced = replaced + 1
                     log(string.format("Order %d: replaced by the host's own order", watch.target.serial))
                     orderBook.watch[slot] = nil
                 end
             end
         end
     end
-    if #names > 0 then
+    -- In the common squad (1.9.1) every fighter is player 2's too: only an order of player 2 still running is news.
+    if #names > 0 and (shared.handsOver() or replaced > 0) then
         log("Conflict: the host gave its own order to handed-over " .. table.concat(names, ", ") .. "; the newest order wins")
-        if showEvent then showEvent("Этот боец у друга: твой приказ заменил его приказ (выполняется последний)") end
+        if showEvent then
+            showEvent(shared.handsOver() and "Этот боец у друга: твой приказ заменил его приказ (выполняется последний)"
+                or "Твой приказ заменил приказ друга (выполняется последний)")
+        end
     end
 end
 
@@ -539,7 +551,10 @@ local function orderSlots()
         if #slots > 0 then return table.concat(slots, ",") end
         if hostOnly > 0 then
             quiet("hostOnly", "Order ignored: the selected fighters are the host's, not handed over")
-            if showEvent then showEvent("Эти бойцы у хоста. Попроси передать их (F5) или выбери своих") end
+            if showEvent then
+                showEvent(share.commonSquad and not shared.handsOver() and "Этих бойцов нет в общем отряде: хост держит их в лагере"
+                    or "Эти бойцы у хоста. Попроси передать их (F5) или выбери своих")
+            end
             return nil
         end
     end
@@ -857,7 +872,8 @@ function pose.apply(entry, wanted)
     -- 1.9.0: the real fighter's health. Not in `done` (a pose change is logged, a hit is not); a death goes its own way.
     local health = tonumber(wanted[#pose.fields + 2] or "")
     local mine = tonumber(have[#pose.fields + 2] or "")
-    if share.health and health and mine and health > 0 and math.abs(health - mine) >= 1 and not pose.failed.health then
+    local held = entry.healthHoldUntil and os.time() < entry.healthHoldUntil
+    if share.health and health and mine and health > 0 and math.abs(health - mine) >= 1 and not pose.failed.health and not held then
         local ok, err = checks.setHealth(actor, health)
         if ok then
             rare("copyhealth:" .. tostring(entry.localName), 10, string.format("Copy %s takes the health of the other player's fighter: %d -> %d",
@@ -875,24 +891,80 @@ end
 
 -- Where an enemy looks (1.8.3). The host's guard had turned away from the host's fighter, while player 2's copy of
 -- the same guard looked the other way, its cone of vision straight at that fighter (with no alert: player 2's copies
--- do not see, the host's game decides). The body turned with the host's guard, but an enemy looks where its AI
--- controller points (the control rotation, which the game turns while a guard looks around), and the copy's
--- controller no longer ticks (see holdPuppet): it kept pointing where the local AI had left it. The host now sends
--- its enemies' control rotation (the last value of an "E" line), and the copy's controller is pointed the same way,
--- again every second in case something turned it.
-function pose.look(entry, look)
-    entry.lookTicks = (entry.lookTicks or 0) + 1
-    if entry.lookSet == look and entry.lookTicks < 20 then return end
-    entry.lookTicks = 0
-    local controller
-    pcall(function() controller = entry.actor.Controller end)
-    if not controller or not controller:IsValid() then return end
-    local ok, err = pcall(function() controller:SetControlRotation({ Pitch = 0, Yaw = look, Roll = 0 }) end)
-    if not ok and not pose.failed.look then
-        pose.failed.look = true
-        log("Copies of the host's enemies cannot look where the host's enemies look: " .. tostring(err))
+-- do not see, the host's game decides). 1.8.3 pointed the copy's AI controller where the host's guard's controller
+-- pointed. Not enough (players, 7 December, 1.9.0: a guard of player 2 "froze and would not turn away", the cones of
+-- the same guards pointed different ways): the game's header dump shows that the cone is a component of its own,
+-- BP_Enemy_C.ViewCone (UViewConeComponent), which the game turns by itself (IsViewConeRotBySensor,
+-- RotateViewConeBySensorRot, and BP_Enemy_C.RotateConeFake while a guard looks around), and the copy's controller
+-- can be gone (see holdPuppet). So the host sends where the cone itself points (yaw and pitch, the last values of
+-- an "E" line), and the copy's cone stops turning by itself and is turned the same way; its controller too.
+function pose.coneOf(actor, name)
+    local yaw, pitch, coneYaw, controllerYaw
+    pcall(function()
+        local cone = actor.ViewCone
+        if cone and cone:IsValid() then
+            local rotation = cone:K2_GetComponentRotation()
+            coneYaw, pitch = rotation.Yaw, rotation.Pitch
+        end
+    end)
+    pcall(function()
+        local controller = actor.Controller
+        if controller and controller:IsValid() then controllerYaw = controller:GetControlRotation().Yaw end
+    end)
+    yaw = coneYaw or controllerYaw
+    if coneYaw == nil then pitch = nil end
+    -- What turns the cone in this game, for the log: an enemy whose cone and controller look different ways.
+    if coneYaw and controllerYaw and (pose.coneLogs or 0) < 30 then
+        local apart = math.abs(((coneYaw - controllerYaw) + 180) % 360 - 180)
+        if apart > 15 then
+            local bySensor = "?"
+            pcall(function() bySensor = tostring(actor.ViewCone.IsViewConeRotBySensor) end)
+            pose.coneLogs = (pose.coneLogs or 0) + 1
+            rare("cone:" .. tostring(name), 60, string.format("Enemy %s: its cone looks at %d (pitch %d), its controller at %d, its body at %d (cone turned by sensor: %s)",
+                tostring(name), math.floor(coneYaw + 0.5), math.floor((pitch or 0) + 0.5), math.floor(controllerYaw + 0.5),
+                math.floor((actor:K2_GetActorRotation().Yaw or 0) + 0.5), bySensor))
+        end
     end
-    entry.lookSet = look
+    return yaw, pitch
+end
+function pose.look(entry, look, pitch)
+    entry.lookTicks = (entry.lookTicks or 0) + 1
+    if entry.lookSet == look and entry.lookPitchSet == pitch and entry.lookTicks < 20 then return end
+    local again = entry.lookSet == look and entry.lookPitchSet == pitch
+    entry.lookTicks = 0
+    local actor = entry.actor
+    local cone
+    pcall(function() cone = actor.ViewCone end)
+    if cone and cone:IsValid() then
+        if not entry.coneHeld then
+            entry.coneHeld = true
+            pcall(function() cone.IsViewConeRotBySensor = false end)
+        elseif again and (entry.coneTurnedBack or 0) < 3 then
+            -- Set a second ago and turned away since: something here turns it (logged, at most three times a copy).
+            local now
+            pcall(function() now = cone:K2_GetComponentRotation().Yaw end)
+            if now and math.abs(((now - look) + 180) % 360 - 180) > 20 then
+                entry.coneTurnedBack = (entry.coneTurnedBack or 0) + 1
+                log(string.format("Copy %s: its cone turned to %d here after it was set to %d: something here turns it",
+                    tostring(entry.localName), math.floor(now + 0.5), look))
+            end
+        end
+        local ok, err = pcall(function() cone:K2_SetWorldRotation({ Pitch = pitch or 0, Yaw = look, Roll = 0 }, false, {}, true) end)
+        if not ok and not pose.failed.cone then
+            pose.failed.cone = true
+            log("Copies of the host's enemies cannot turn their cone of vision: " .. tostring(err))
+        end
+    end
+    local controller
+    pcall(function() controller = actor.Controller end)
+    if controller and controller:IsValid() then
+        local ok, err = pcall(function() controller:SetControlRotation({ Pitch = 0, Yaw = look, Roll = 0 }) end)
+        if not ok and not pose.failed.look then
+            pose.failed.look = true
+            log("Copies of the host's enemies cannot look where the host's enemies look: " .. tostring(err))
+        end
+    end
+    entry.lookSet, entry.lookPitchSet = look, pitch
 end
 
 -- Last resort when the game's own death did not happen: let the body fall, or hide it.
@@ -977,7 +1049,8 @@ local function resetView(map, sameWorld)
     end
     if map and not sameWorld then worldSerial = worldSerial + 1 end
     if not sameWorld and shared.on and view and view.map then -- a mission was running: this is a new one
-        log("Shared squad ends with this world: each player leads their own squad again until the host presses F5")
+        log("Shared squad ends with this world: each player leads their own squad again until "
+            .. (share.commonSquad and "the two games are paired in the next one" or "the host presses F5"))
         shared.on, shared.owners, shared.generation = false, {}, nil
     end
     local old = view
@@ -1130,6 +1203,9 @@ onPartisanDamage = function(actor, damage)
         rare("hurt:" .. name, 4, string.format("Own fighter %s took %.1f damage here", name, damage))
     end
     if not source or damage <= 0 then return end
+    -- 1.9.1: the copy keeps the health it has left for three seconds, until the real fighter has taken the same hit
+    -- there (1.9.0 logs, 7 December: "takes the health of the other player's fighter: 25 -> 70" right after the hit).
+    pcall(function() view.entries[view.bound[name]].healthHoldUntil = os.time() + 3 end)
     hitNumber = hitNumber + 1
     view.hits[#view.hits + 1] = { number = hitNumber, name = source, damage = damage, at = os.time() }
     log(string.format("Copy of the other player's %s took %.1f damage here, sending it", source, damage))
@@ -2412,15 +2488,12 @@ local function writeWorld()
                 local rotation = actor:K2_GetActorRotation()
                 local alive, health = lifeOf(actor, name)
                 if path and not classes[class] then classes[class] = true; lines[#lines + 1] = "C " .. class .. " " .. path end
-                -- 1.8.3: an enemy's line ends with where it looks (its AI controller's rotation), see pose.look.
+                -- 1.8.3: an enemy's line ends with where it looks, see pose.look. 1.9.1: its cone of vision (yaw and
+                -- pitch), the controller's rotation only if it has no cone.
                 local look = ""
                 if kind == "E" and share.look then
-                    pcall(function()
-                        local controller = actor.Controller
-                        if controller and controller:IsValid() then
-                            look = " " .. math.floor((controller:GetControlRotation().Yaw or 0) + 0.5)
-                        end
-                    end)
+                    local yaw, pitch = pose.coneOf(actor, name)
+                    if yaw then look = " " .. math.floor(yaw + 0.5) .. (pitch and (" " .. math.floor(pitch + 0.5)) or "") end
                 end
                 lines[#lines + 1] = string.format("%s %s %d %d %d %d %d %d %s%s", kind, name,
                     math.floor(position.X + 0.5), math.floor(position.Y + 0.5), math.floor(position.Z + 0.5),
@@ -2466,6 +2539,9 @@ local function writeWorld()
     if role == "Host" and share.restart and deathButton.fn then
         lines[#lines + 1] = "B " .. deathButton.count .. " " .. deathButton.fn
     end
+    -- 1.9.1: player 2's game says it follows the host's squad; only then does the host share it (an older player 2
+    -- would keep its own squad, and the host would stop showing it).
+    if role ~= "Host" and coopMode == "mirror" and share.commonSquad then lines[#lines + 1] = "Y follow" end
     if role == "Host" and coopMode == "mirror" and shared.on then
         lines[#lines + 1] = "Y shared " .. assignment.generation
         for slot = 1, maxSlots do
@@ -2555,7 +2631,7 @@ local function readPeerWorld()
     view.tick = view.tick + 1
     if view.tick - view.indexedAt >= 8 then reindex(); sweepLeftoverCopies() end
     local classes, entries, killed, hits, damages, articy, poses = {}, {}, {}, {}, {}, {}, {}
-    local peerSession, peerSerial, hostAlert, peerShared, hostButton
+    local peerSession, peerSerial, hostAlert, peerShared, hostButton, peerFollows
     local owners, peer = {}, story.newPeer()
     view.peerMap = nil
     for line in text:gmatch("[^\r\n]+") do
@@ -2578,7 +2654,8 @@ local function readPeerWorld()
             local session, serial = line:match("^S (%S+) (%d+)")
             peerSession, peerSerial = session, tonumber(serial)
         elseif first == "Y " then
-            peerShared = tonumber(line:match("^Y shared (%d+)"))
+            peerShared = tonumber(line:match("^Y shared (%d+)")) or peerShared
+            peerFollows = peerFollows or line == "Y follow"
         elseif first == "O " then
             local slot, name = line:match("^O ([1-6]) (%S+)")
             if slot then owners[name] = tonumber(slot) end
@@ -2593,7 +2670,7 @@ local function readPeerWorld()
             if name then poses[name] = pose.parse(values) end
         elseif story.parse(line, peer) then -- quest stages, death screens, triggers, cutscenes, saves, warnings
         else
-            local entry = { line:match("^([PEN]) (%S+) (%-?%d+) (%-?%d+) (%-?%d+) (%-?%d+) ([01]) (%-?%d+) ?(%S*) ?(%-?%d*)") }
+            local entry = { line:match("^([PEN]) (%S+) (%-?%d+) (%-?%d+) (%-?%d+) (%-?%d+) ([01]) (%-?%d+) ?(%S*) ?(%-?%d*) ?(%-?%d*)") }
             if entry[1] then entries[#entries + 1] = entry end
         end
     end
@@ -2623,11 +2700,17 @@ local function readPeerWorld()
         log(string.format("Paired with the other game's world for %d s: kills, hits and story steps are synced from now on", paired))
     end
     -- The host handed fighters over: from now on this game shows the host's squad with player 2's own fighters.
-    -- Off since 1.8.1 (share.squad): each player keeps their own squad, whatever an older host sends.
-    if role ~= "Host" and mirrorMode and share.squad and sameMap and peerShared and not shared.on then
+    -- Off in 1.8.1-1.9.0 (share.squad): each player kept their own squad, whatever an older host sent. On again
+    -- since 1.9.1 by itself (share.commonSquad).
+    -- The common squad waits for the pairing too: right after a restart the host's game may still send its old world.
+    if role ~= "Host" and mirrorMode and shared.allowed() and sameMap and peerShared and not shared.on
+        and (share.squad or view.settledAt) then
         shared.on = true
         log("The host made the squad shared (handover " .. peerShared .. "): own fighters now follow the host's fighters")
-        if showEvent then showEvent("Отряд общий: твои бойцы повторяют бойцов хоста, приказы переданным бойцам идут через хоста") end
+        if showEvent then
+            showEvent(share.commonSquad and "Отряд общий: командуй любым бойцом, приказ выполнит игра хоста"
+                or "Отряд общий: твои бойцы повторяют бойцов хоста, приказы переданным бойцам идут через хоста")
+        end
         for key, entry in pairs(view.entries) do
             if entry.squad and entry.copy then -- a copy of the host's fighter gives way to our own fighter
                 pcall(function() entry.actor:K2_DestroyActor() end)
@@ -2636,6 +2719,7 @@ local function readPeerWorld()
         end
     end
     if role ~= "Host" then shared.owners, shared.generation = owners, peerShared end
+    view.peerFollows = peerFollows
     -- The host pressed a button on its death screen ("Last save", "Restart", ...): the same button is pressed on
     -- player 2's death screen, so each game loads its own last save point the way the game does it. Presses made
     -- before this world was seen here are not repeated.
@@ -2796,8 +2880,8 @@ local function readPeerWorld()
     end
 
     for _, parsed in ipairs(entries) do
-        local kind, name, x, y, z, yaw, alive, _, class, look = table.unpack(parsed)
-        x, y, z, yaw, look = tonumber(x), tonumber(y), tonumber(z), tonumber(yaw), tonumber(look)
+        local kind, name, x, y, z, yaw, alive, _, class, look, lookPitch = table.unpack(parsed)
+        x, y, z, yaw, look, lookPitch = tonumber(x), tonumber(y), tonumber(z), tonumber(yaw), tonumber(look), tonumber(lookPitch)
         local hostDead = alive == "0"
         local path = class ~= "" and classes[class]
         -- Which entries this side mirrors: the other squad (as a copy) always in mirror mode; on player 2 the
@@ -2863,7 +2947,7 @@ local function readPeerWorld()
             elseif entry.engine then
                 stats.engine = stats.engine + 1
             else
-                entry.target = { X = x, Y = y, Z = z, Yaw = yaw, Look = look }
+                entry.target = { X = x, Y = y, Z = z, Yaw = yaw, Look = look, LookPitch = lookPitch }
                 entry.moveSent = false
                 local localDead = deaths[entry.localName] or fallen(entry.actor)
                 if hostDead and not entry.own and not entry.killed and settled then
@@ -2896,11 +2980,12 @@ local function readPeerWorld()
         end
     end
 
-    -- The other player's fighters crouch, take cover and hide here as they do there (see pose).
+    -- The other player's fighters crouch, take cover and hide here as they do there (see pose). 1.9.1: so do player
+    -- 2's own fighters that follow the host's in the common squad, and take their health.
     if mirror and share.stance and sameMap then
         for name, wanted in pairs(poses) do
             local entry = view.entries["peer:" .. name]
-            if entry and entry.copy and not entry.killed and entry.actor:IsValid() then
+            if entry and (entry.copy or entry.follower) and not entry.killed and entry.actor:IsValid() then
                 local done = pose.apply(entry, wanted)
                 local text = table.concat(wanted, " ", 1, math.min(#wanted, #pose.fields + 1)) -- not the health
                 if entry.wantedPose ~= text and (entry.wantedPose or #done > 0) and (view.copyPoseLogs or 0) < 300 then
@@ -3209,7 +3294,7 @@ local function smoothWorld()
                     entry.turnTicks = 0
                 end
             end
-            if target.Look and share.look and entry.kind == "E" and not entry.own then pose.look(entry, target.Look) end
+            if target.Look and share.look and entry.kind == "E" and not entry.own then pose.look(entry, target.Look, target.LookPitch) end
         end
     end
 end
@@ -3690,6 +3775,49 @@ do
     end
 end
 
+-- The common squad (1.9.1, share.commonSquad). Once the two games are paired in a mission, every fighter of the
+-- host's squad that is in it (PartisanActivityState 0; Fetisov and Sanek wait at the camp with 1) is handed to player
+-- 2 too, without a key, and so is one that joins later. The host orders them in its game as before; player 2's
+-- orders for them run in the host's game (see orderBook), the last order wins. Player 2's own fighters follow them.
+function shared.autoAssign()
+    if role ~= "Host" or coopMode ~= "mirror" or not share.commonSquad or not view or not view.settledAt then return end
+    if not view.peerFollows then
+        return rare("common-old", 300, "Common squad: player 2's game does not say it follows the host's squad (a mod older than 1.9.1?): each player keeps their own squad")
+    end
+    local world = helpers.GetWorld()
+    if not world or not world:IsValid() then return end
+    validateAssignment()
+    if assignedCount() == 0 then assignment.world = world:GetAddress() end
+    local known, added = {}, {}
+    for _, fighter in pairs(assignment.fighters) do known[fighter.name] = true end
+    for _, actor in ipairs(FindAllOf("Character") or {}) do
+        local name = actor:IsValid() and fname(actor)
+        if name and not copyNames[name] and not view.copies[name] and isPartisan(actor) then
+            local full = actor:GetFullName()
+            local activity
+            pcall(function() activity = actor.PartisanActivityState end)
+            if not known[full] and (activity == nil or activity == 0) and lifeOf(actor, name) == 1 then
+                for slot = 1, maxSlots do
+                    if not assignment.fighters[slot] then
+                        assignment.fighters[slot], known[full] = { actor = actor, name = full }, true
+                        added[#added + 1] = slot .. " " .. name
+                        break
+                    end
+                end
+            end
+        end
+    end
+    if #added == 0 then return end
+    table.sort(added)
+    assignment.generation = assignment.generation + 1
+    checks.want("handover")
+    log("Common squad: player 2 orders the host's fighters too: " .. table.concat(added, ", "))
+    if not shared.on then
+        shared.on = true
+        if showEvent then showEvent("Отряд общий: друг тоже командует твоими бойцами") end
+    end
+end
+
 local worldLoopTicks = 0
 local function worldLoop()
     -- Before the mission check: the logos play before the main menu.
@@ -3746,6 +3874,10 @@ local function worldLoop()
     if worldLoopTicks % 10 == 4 and role == "Host" and coopMode == "mirror" and share.warn then
         ok, err = pcall(story.watchSpotted)
         if not ok then rare("spotted", 30, "Spotted watch: " .. tostring(err)) end
+    end
+    if worldLoopTicks % 20 == 5 then
+        ok, err = pcall(shared.autoAssign)
+        if not ok then rare("common", 30, "Common squad: " .. tostring(err)) end
     end
     if worldLoopTicks % 5 == 3 then
         ok, err = pcall(story.watchPause)
@@ -3824,12 +3956,17 @@ end
 local function hudLines()
     local mirror = coopMode == "mirror"
     local lines = { string.format("Кооператив · игроков: %d/2 · %s", online and 2 or 1,
-        mirror and (shared.on and "общий отряд хоста" or "у каждого свой отряд") or "вход в игру хоста") }
+        mirror and (shared.on and "общий отряд хоста" or share.commonSquad and "отряд станет общим после сверки"
+            or "у каждого свой отряд") or "вход в игру хоста") }
     if role == "Host" and shared.handsOver() then
         local count = 0
         for _ in pairs(assignment.fighters) do count = count + 1 end
         lines[#lines + 1] = count > 0 and ("Другу передано бойцов: " .. count .. " · " .. hud.keys.handOver .. " добавить · " .. hud.keys.takeBack .. " забрать")
             or ("Выдели бойцов и нажми " .. hud.keys.handOver .. ", чтобы передать их другу")
+    elseif role == "Host" and mirror and share.commonSquad and shared.on then
+        local count = 0
+        for _ in pairs(assignment.fighters) do count = count + 1 end
+        lines[#lines + 1] = "Друг тоже командует бойцами: " .. count .. " · выполняется последний приказ"
     elseif role ~= "Host" then
         local state = hostState()
         local count = state and state.count or 0
@@ -3837,7 +3974,8 @@ local function hudLines()
             lines[#lines + 1] = "Бойцы хоста у тебя: " .. count .. " · приказы получают выделенные из них"
             lines[#lines + 1] = hud.keys.move .. " идти · " .. hud.keys.addToRoute .. " в маршрут · " .. hud.keys.stop .. " стоп · приказы идут через хоста"
         elseif shared.on then
-            lines[#lines + 1] = "Отряд общий: твои бойцы повторяют бойцов хоста. Попроси хоста передать бойцов (F5)"
+            lines[#lines + 1] = share.commonSquad and not shared.handsOver() and "Отряд общий: ждём бойцов хоста"
+                or "Отряд общий: твои бойцы повторяют бойцов хоста. Попроси хоста передать бойцов (F5)"
         elseif count > 0 then
             local picked = {}
             for slot = 1, maxSlots do if chosen[slot] then picked[#picked + 1] = tostring(slot) end end
@@ -4335,7 +4473,8 @@ if role == "Host" then
         if not ok then log(tostring(err)) end
     end)
     LoopInGameThreadWithDelay(50, worldLoop)
-    log("Loaded 1.9.0 (" .. coopMode .. "). " .. (shared.handsOver() and "F5 hands the selected fighters to player 2 (up to 6). F6 takes them back."
+    log("Loaded 1.9.1 (" .. coopMode .. "). " .. (shared.handsOver() and "F5 hands the selected fighters to player 2 (up to 6). F6 takes them back."
+        or share.commonSquad and "One squad, the host's: once the games are paired, player 2 orders any of the host's fighters too; F5 and F6 are left to the game (F5 is its quick save)."
         or "Each player leads their own squad; F5 and F6 are left to the game (F5 is its quick save)."))
 elseif role == "Client" then
     bindControl(controls.move, function() moveToCursor(false) end)
@@ -4364,7 +4503,8 @@ elseif role == "Client" then
         if not ok then log(tostring(err)) end
     end)
     LoopInGameThreadWithDelay(50, worldLoop)
-    log("Loaded 1.9.0 (" .. coopMode .. "). " .. (shared.handsOver() and "Right click sends handed-over fighters to the cursor, Shift+right click adds to the route, 1..6 pick fighters, 0 picks all, Delete stops."
+    log("Loaded 1.9.1 (" .. coopMode .. "). " .. (shared.handsOver() and "Right click sends handed-over fighters to the cursor, Shift+right click adds to the route, 1..6 pick fighters, 0 picks all, Delete stops."
+        or share.commonSquad and "One squad, the host's: once the games are paired, own fighters follow the host's, and orders to them run in the host's game."
         or "Each player leads their own squad with the game's own controls."))
 else
     error("Unknown second-fighter role")
