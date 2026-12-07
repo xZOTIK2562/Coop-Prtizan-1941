@@ -1267,6 +1267,19 @@ start("Host", "mirror")
 runWorld(6)
 assert(files["test/world.txt"]:find("\nE Guard_C 0 0 0 45 1 %-1 BP_Enemy_C 75 %-10\n"), files["test/world.txt"])
 assert(logged("Enemy Guard_C: its cone looks at 75 %(pitch %-10%), its controller at %-120, its body at 45 %(cone turned by sensor: true%)"), "cone and controller looking apart not logged")
+-- In the host's real game (7 December) most guards' cones were switched off and read 0 (pitch 0) while the guards
+-- looked elsewhere: the controller's look is sent for them, without a pitch.
+coneGuard.ViewCone.IsViewConeActivated = false
+runWorld(6)
+assert(files["test/world.txt"]:find("\nE Guard_C 0 0 0 45 1 %-1 BP_Enemy_C %-120\n"), "a switched-off cone was sent: " .. files["test/world.txt"])
+assert(logged("Enemy Guard_C: its cone reads 75 %(pitch %-10%) and is switched off; its controller's %-120 is sent instead"), "a switched-off cone not logged")
+coneGuard.ViewCone.IsViewConeActivated = true
+coneGuard.ViewCone.rotation = { Pitch = 0, Yaw = 0, Roll = 0 }
+runWorld(6)
+assert(files["test/world.txt"]:find("\nE Guard_C 0 0 0 45 1 %-1 BP_Enemy_C %-120\n"), "a cone never turned (0, 0) was sent: " .. files["test/world.txt"])
+coneGuard.ViewCone.rotation = { Pitch = -10.2, Yaw = 75.4, Roll = 0 }
+runWorld(6)
+assert(files["test/world.txt"]:find("\nE Guard_C 0 0 0 45 1 %-1 BP_Enemy_C 75 %-10\n"), "a turned cone not sent again: " .. files["test/world.txt"])
 reset(); printed = {}
 local coneLooks = {}
 local conePuppet = character("Guard_C", 3, { "BP_Enemy_C" }, 500, 500)

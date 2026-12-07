@@ -899,10 +899,11 @@ end
 -- can be gone (see holdPuppet). So the host sends where the cone itself points (yaw and pitch, the last values of
 -- an "E" line), and the copy's cone stops turning by itself and is turned the same way; its controller too.
 function pose.coneOf(actor, name)
-    local yaw, pitch, coneYaw, controllerYaw
+    local yaw, pitch, coneYaw, controllerYaw, active
     pcall(function()
         local cone = actor.ViewCone
         if cone and cone:IsValid() then
+            active = cone.IsViewConeActivated ~= false
             local rotation = cone:K2_GetComponentRotation()
             coneYaw, pitch = rotation.Yaw, rotation.Pitch
         end
@@ -911,6 +912,16 @@ function pose.coneOf(actor, name)
         local controller = actor.Controller
         if controller and controller:IsValid() then controllerYaw = controller:GetControlRotation().Yaw end
     end)
+    -- A cone the game has switched off is not turned: it reads 0 (pitch 0). The host's game on 7 December, 1.9.1:
+    -- 20 of 29 guards sent "0 0" while their controllers and bodies looked elsewhere. Their controller is sent then.
+    if coneYaw and controllerYaw and (active == false or (coneYaw == 0 and (pitch or 0) == 0
+        and math.abs(((controllerYaw - coneYaw) + 180) % 360 - 180) > 15)) then
+        pose.conesOff = (pose.conesOff or 0) + 1
+        rare("cone-off", 300, string.format("Enemy %s: its cone reads %d (pitch %d) and is %s; its controller's %d is sent instead (%d such reads so far)",
+            tostring(name), math.floor(coneYaw + 0.5), math.floor((pitch or 0) + 0.5), active == false and "switched off" or "not turned yet",
+            math.floor(controllerYaw + 0.5), pose.conesOff))
+        coneYaw = nil
+    end
     yaw = coneYaw or controllerYaw
     if coneYaw == nil then pitch = nil end
     -- What turns the cone in this game, for the log: an enemy whose cone and controller look different ways.
