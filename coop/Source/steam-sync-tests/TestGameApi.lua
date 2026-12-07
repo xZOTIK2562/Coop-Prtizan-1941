@@ -923,7 +923,7 @@ copies = {}
 controller.SelectedPartisans = { keptZorin }
 start("Host", "mirror")
 assert(callbacks.F5 == nil and callbacks.F6 == nil, "F5/F6 still hand fighters over in mirror mode")
-assert(logged("Loaded 1%.8%.3 %(mirror%)%. Each player leads their own squad"), "mirror load line")
+assert(logged("Loaded 1%.9%.0 %(mirror%)%. Each player leads their own squad"), "mirror load line")
 runWorld(12)
 assert(not files["test/world.txt"]:find("\nY shared", 1, true), files["test/world.txt"])
 ticks[1]()
@@ -1002,7 +1002,7 @@ local watcher = character("BP_Enemy_Kar_1", 3, { "BP_Enemy_Kar_C", "BP_Enemy_C" 
 watcher.CurrentTarget = hiderCopy
 characters[#characters + 1] = watcher
 runWorld(70)
-assert(logged("Target: copy BP_Partisan_Zorin_C_2147300000 stands %d+ units from the other player's fighter; pose here 1 0 2 1 0 0 %-, there 1 0 2 0 0 0 %(crouched TypeState HideoutPointState PartisanActivityState IsBattle hidden speed%)"), "copy target detail not logged")
+assert(logged("Target: copy BP_Partisan_Zorin_C_2147300000 stands %d+ units from the other player's fighter; pose here 1 0 2 1 0 0 %- %-, there 1 0 2 0 0 0 %(crouched TypeState HideoutPointState PartisanActivityState IsBattle hidden speed health%)"), "copy target detail not logged")
 statics.BeginDeferredActorSpawnFromClass = poseSpawn
 -- F9 is the game's quick load: the scan moved to F7 and F9 is left to the game.
 assert(callbacks.F7 and not callbacks.F9, "the scan still on F9")
@@ -1310,8 +1310,9 @@ local function storyLines(a, b, f, extra) return storyWorld:format(a, b, f, 0, "
 files["test/peer-world.txt"] = storyLines(0, 0, 0)
 runWorld(20)
 assert(files["test/world.txt"]:find("\nQ Keeper_A 1 0", 1, true) and files["test/world.txt"]:find("\nQ BP_QuestKeeper_Move_C#7 1 0", 1, true), files["test/world.txt"])
--- A stage finished there before the pairing is the other game's own: logged, not replayed.
-files["test/peer-world.txt"] = storyLines(1, 0, 0)
+-- A stage finished there before the pairing is the other game's own: logged, not replayed (a door it opened
+-- three times before the pairing too, see the doors below).
+files["test/peer-world.txt"] = storyLines(1, 0, 0, "\nJ BP_Barrack_Door_A_C_0 3")
 runWorld(6)
 pairWorlds()
 assert(#finished == 0, "a stage finished before the pairing was replayed")
@@ -1365,8 +1366,137 @@ runWorld(6)
 ticks[1]()
 assert(hudText:find("Тебя замечают у хоста: Zorin", 1, true), hudText)
 assert(logged("The host's Guard_9 is suspicious of our BP_Partisan_Zorin_C_30: warned"), "warning not logged")
+
+-- 1.9.0: doors. A door opened here is counted and sent; one opened there opens here (Open(), then ForceOpenDoor() if
+-- it stays shut), and an opening replayed here is not counted, or the two games would open it back and forth.
+local gate = { IsValid = function() return true end, GetFName = function() return fakeName("BP_Barrack_Door_A_C_0") end,
+    DoorState = 1, opens = 0, forced = 0 }
+gate.Open = function(self) self.opens = self.opens + 1 end -- stays shut here: ForceOpenDoor() must follow
+gate.ForceOpenDoor = function(self) self.forced = self.forced + 1; self.DoorState = 0 end
+local spawnedGate = { IsValid = function() return true end, GetFName = function() return fakeName("BP_Door_C_2147300001") end, DoorState = 1 }
+local findAllDoors = FindAllOf
+FindAllOf = function(name)
+    if name == "Core_Gate_C" then return { gate, spawnedGate } end
+    return findAllDoors(name)
+end
+runWorld(20)
+assert(logged("Doors watched: 1 new %(BP_Barrack_Door_A_C_0%)"), "the doors were not found")
+gate.DoorState = 0
+runWorld(10)
+assert(logged("Door BP_Barrack_Door_A_C_0 opened here %(1%)"), "our own door opening not logged")
+runWorld(6)
+assert(files["test/world.txt"]:find("\nJ BP_Barrack_Door_A_C_0 1", 1, true), files["test/world.txt"])
+assert(not files["test/world.txt"]:find("BP_Door_C_2147300001", 1, true), "a door spawned while playing was sent")
+gate.DoorState = 1 -- shut by itself after its CloseTime
+runWorld(10)
+files["test/peer-world.txt"] = storyLines(1, 1, 1, "\nJ BP_Barrack_Door_A_C_0 3") -- its openings before the pairing
+runWorld(12)
+assert(gate.opens == 0 and gate.forced == 0, "a door the other game opened before the pairing was opened here")
+files["test/peer-world.txt"] = storyLines(1, 1, 1, "\nJ BP_Barrack_Door_A_C_0 4")
+runWorld(6)
+assert(gate.opens == 1 and logged("Door BP_Barrack_Door_A_C_0 was opened in the other game: opened here too"), "the other game's door not opened here")
+fakeNow = fakeNow + 2
+runWorld(10)
+assert(gate.forced == 1 and gate.DoorState == 0 and logged("Door BP_Barrack_Door_A_C_0 stayed shut after Open%(%): ForceOpenDoor%(%)"), "a door that stayed shut was not forced open")
+runWorld(20)
+assert(files["test/world.txt"]:find("\nJ BP_Barrack_Door_A_C_0 1", 1, true), "a door opened from the other game was counted: " .. files["test/world.txt"])
+assert(gate.opens == 1 and gate.forced == 1, "the other game's door was opened again")
+gate.DoorState = 1 -- shut again: the same opening there does not open it once more
+runWorld(12)
+assert(gate.opens == 1 and gate.forced == 1, "one opening there opened the door here twice")
+
+-- 1.9.0: the tactical pause. Set or lifted here by the player: counted and sent; set by the game itself (IsForce, a
+-- dialogue): not shared; set or lifted there: the same here through SetPause, and not counted back.
+local pauseHook = "/Game/BluePrints/CoreClasses/NewController/BP_PartisanController.BP_PartisanController_C:SetPause"
+assert(hooks[pauseHook], "SetPause not hooked")
+local function pauseCall(set, force)
+    hooks[pauseHook]({ get = function() return controller end }, { get = function() return set end }, { get = function() return force end })
+end
+local pauseCalls = {}
+controller.SetPause = function(self, set, force)
+    pauseCalls[#pauseCalls + 1] = { set, force }
+    pauseCall(set, force)
+    self.IsPause = set
+end
+controller.IsPause = true; pauseCall(true, false)
+runWorld(6)
+assert(logged("Pause here: SetPause%(IsSet=true, IsForce=false%)") and logged("Pause here set by the player %(1%)"), "our own pause not counted")
+assert(files["test/world.txt"]:find("\nU 1 1", 1, true), files["test/world.txt"])
+controller.IsPause = false; pauseCall(false, false)
+runWorld(6)
+assert(files["test/world.txt"]:find("\nU 2 0", 1, true), files["test/world.txt"])
+controller.IsForcePaused, controller.IsPause = true, true; pauseCall(true, true)
+runWorld(6)
+controller.IsForcePaused, controller.IsPause = false, false; pauseCall(false, true)
+runWorld(6)
+assert(logged("Pause here set by the game itself %(not shared%)") and files["test/world.txt"]:find("\nU 2 0", 1, true), "the game's own pause was shared: " .. files["test/world.txt"])
+files["test/peer-world.txt"] = storyLines(1, 1, 1, "\nJ BP_Barrack_Door_A_C_0 4\nU 1 1")
+runWorld(6)
+ticks[1]()
+assert(#pauseCalls == 1 and pauseCalls[1][1] == true and pauseCalls[1][2] == false, "the other game's pause not set here")
+assert(logged("The other game set the tactical pause: paused here too") and logged("SetPause%(IsSet=true, IsForce=false%) %(from the other game%)"), "the other game's pause not logged")
+assert(hudText:find("Напарник поставил паузу", 1, true), hudText)
+runWorld(16)
+assert(files["test/world.txt"]:find("\nU 2 1", 1, true), "the other game's pause was counted here: " .. files["test/world.txt"])
+files["test/peer-world.txt"] = storyLines(1, 1, 1, "\nU 2 0")
+runWorld(16) -- read, then IsPause seen, then written
+assert(#pauseCalls == 2 and pauseCalls[2][1] == false and controller.IsPause == false and files["test/world.txt"]:find("\nU 2 0", 1, true), "the other game's unpause not made here")
+files["test/peer-world.txt"] = storyLines(1, 1, 1, "\nU 3 0") -- a change there that leaves both games unpaused
+runWorld(10)
+assert(#pauseCalls == 2, "SetPause called for a pause state this game already has")
+controller.SetPause, controller.IsPause, controller.IsForcePaused = nil, nil, nil
+FindAllOf = findAllDoors
 FindFirstOf, FindAllOf = findBeforeScreen, findAllStory
+
+-- 1.9.0: health. Our fighter's health goes with its pose (read through its Attributes component, the game's
+-- Comp_Health_C); the copy of the other player's fighter takes it through SetCurrentHealth (or, if that does not
+-- take, through the attribute set's CurrentHealth). No health (0) is not taken: a death goes its own way.
+reset(); printed = {}
+local function healthComponent(value)
+    local component = { IsValid = function() return true end, Attributes = { CurrentHealth = value, HP = 300 }, CharacterStatus = 0 }
+    component.GetCurrentHealth = function(self) return self.Attributes.CurrentHealth end
+    component.SetCurrentHealth = function(self, v) self.Attributes.CurrentHealth = v end
+    return component
+end
+local healthy = character("BP_Partisan_Zorin_C_40", 3, { "BP_Partisan_Zorin_C", "BP_Partisan_C" }, 0, 0, { Attributes = healthComponent(212.4) })
+local spawnBeforeHealth = statics.BeginDeferredActorSpawnFromClass
+statics.BeginDeferredActorSpawnFromClass = function(_, _, _, transform)
+    local copy = character("BP_Partisan_Sanek_C_" .. (2147300000 - #copies), 3, { "BP_Partisan_Sanek_C", "BP_Partisan_C" },
+        transform.Translation.X, transform.Translation.Y, { Attributes = healthComponent(300) })
+    copy.K2_DestroyActor = function() copy.destroyed = true end
+    copies[#copies + 1] = copy
+    characters[#characters + 1] = copy
+    return copy
+end
+characters = { healthy }
+copies = {}
+start("Host", "mirror")
+local wounded = "M ?\nC BP_Partisan_Sanek_C /Game/Chars/BP_Partisan_Sanek.BP_Partisan_Sanek_C\nS 4300 1\n" ..
+    "P Cl_Sanek 500 0 0 0 1 -1 BP_Partisan_Sanek_C\nT Cl_Sanek 0 0 0 0 0 0 - %s"
+files["test/peer-world.txt"] = wounded:format("300")
+runWorld(12)
+assert(files["test/world.txt"]:find("\nT BP_Partisan_Zorin_C_40 - - - - - - - 212", 1, true), files["test/world.txt"])
+assert(logged("Health of BP_Partisan_Zorin_C: Attributes:GetCurrentHealth%(%) = 212%.4 %(maximum 300, CharacterStatus 0%)"), "health source not logged")
+pairWorlds()
+assert(#copies == 1, "the other player's fighter not shown")
+local woundedCopy = copies[1]
+files["test/peer-world.txt"] = wounded:format("120")
+runWorld(12)
+assert(woundedCopy.Attributes.Attributes.CurrentHealth == 120, "the copy did not take the health: " .. woundedCopy.Attributes.Attributes.CurrentHealth)
+assert(logged("Copy BP_Partisan_Sanek_C_2147300000 takes the health of the other player's fighter: 300 %-> 120"), "copy health not logged")
+assert(not logged("takes its pose: speed"), "a health change was logged as a pose change")
+files["test/peer-world.txt"] = wounded:format("0")
+runWorld(12)
+assert(woundedCopy.Attributes.Attributes.CurrentHealth == 120, "a dead fighter's 0 was taken by its copy")
+woundedCopy.Attributes.SetCurrentHealth = function() end -- the game kept it: the attribute set is written
+files["test/peer-world.txt"] = wounded:format("90")
+runWorld(12)
+assert(woundedCopy.Attributes.Attributes.CurrentHealth == 90, "the copy's attribute set was not written")
+files["test/peer-world.txt"] = wounded:format("-") -- an older version, or no health known there
+runWorld(12)
+assert(woundedCopy.Attributes.Attributes.CurrentHealth == 90, "a missing health changed the copy")
+statics.BeginDeferredActorSpawnFromClass = spawnBeforeHealth
 print = realPrint
 
 os.time, FindFirstOf, FindAllOf = realTime, findFirst, findAllBefore
-print("PASS Lua game API boundary: hand over several fighters (join mode), point and step orders, groups, stale and released assignments, client keys, own squads in mirror mode, copy poses and stuck copies, world pairing after loads, copy holds, story replay, enemy look, fog of war for copies")
+print("PASS Lua game API boundary: hand over several fighters (join mode), point and step orders, groups, stale and released assignments, client keys, own squads in mirror mode, copy poses and stuck copies, world pairing after loads, copy holds, story replay, enemy look, fog of war for copies, doors, shared pause, fighters' health")

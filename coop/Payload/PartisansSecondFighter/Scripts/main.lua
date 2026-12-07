@@ -64,6 +64,10 @@ local share = {
     -- 1.8.3:
     fog         = true,   -- the other player's fighters (their copies here) clear the fog of war here too
     look        = true,   -- player 2's copies of the host's enemies look where the host's enemies look (their cone)
+    -- 1.9.0:
+    doors       = true,   -- a door opened in one game opens in the other
+    pause       = true,   -- the tactical pause is shared: a pause set or lifted in one game is set or lifted in the other
+    health      = true,   -- a copy of the other player's fighter has that fighter's health
     -- F5 hands the host's selected fighters to player 2 (one shared squad, the host's). Off since 1.8.1: each player
     -- leads their own squad, and F5 is only the game's quick save. The join mode always hands fighters over.
     squad       = false,
@@ -650,6 +654,8 @@ local hookList = {
     { "/Game/BluePrints/CoreClasses/Character/BP_Partisan.BP_Partisan_C:ReceivePointDamage", "damage" },
     { "/Game/BluePrints/CoreClasses/Character/BP_Enemy.BP_Enemy_C:ReceivePointDamage", "enemyDamage" },
     { "/Game/BluePrints/GameModes/Partisans/GameStates/Partisans_GameState.Partisans_GameState_C:CallAlertStarted", "alert" },
+    -- 1.9.0: the tactical pause (SetPause(IsSet, IsForce)), see story.onPause.
+    { "/Game/BluePrints/CoreClasses/NewController/BP_PartisanController.BP_PartisanController_C:SetPause", "pause" },
 }
 local function hookGame()
     if gameHooks.tries >= 5 then return end
@@ -658,7 +664,7 @@ local function hookGame()
     for _, item in ipairs(hookList) do
         local path, kind = item[1], item[2]
         if not gameHooks.done[path] then
-            gameHooks.done[path] = pcall(RegisterHook, path, function(context, first)
+            local function handler(context, first, second)
                 local ok, actor = pcall(function() return context:get() end)
                 if not ok or not actor then return end
                 if kind == "death" then
@@ -679,8 +685,25 @@ local function hookGame()
                     -- UE4SS in 1.6.0 (quest functions). Player 2's game starts its alert without one.
                     rare("alert", 5, "Alert started in this game (" .. role .. ")")
                     if onAlert then onAlert(actor, nil) end
+                elseif kind == "pause" then
+                    -- Its shape is known (the scan: BoolProperty IsSet, BoolProperty IsForce).
+                    local gotSet, isSet = pcall(function() return first:get() end)
+                    local gotForce, isForce = pcall(function() return second:get() end)
+                    if gotSet and gameHooks.onPause then gameHooks.onPause(isSet == true, gotForce and isForce == true) end
                 end
-            end)
+            end
+            gameHooks.done[path] = pcall(RegisterHook, path, handler)
+            if not gameHooks.done[path] and kind == "pause" then
+                -- The controller's blueprint may sit elsewhere in this build: its path as the running game names it.
+                local controller = partisanController()
+                local full
+                if controller then pcall(function() full = controller:GetClass():GetFullName() end) end
+                local real = full and full:match("^%S+ (/%S+)$")
+                if real and real .. ":SetPause" ~= path then
+                    gameHooks.done[path] = pcall(RegisterHook, real .. ":SetPause", handler)
+                    if gameHooks.done[path] then log("Pause hook: " .. real .. ":SetPause") end
+                end
+            end
         end
         if gameHooks.done[path] then hooked = hooked + 1 end
     end
@@ -776,9 +799,13 @@ function pose.of(actor)
     local speed = "-"
     pcall(function() speed = tostring(math.floor(actor.CharacterMovement.MaxWalkSpeed + 0.5)) end)
     values[#pose.fields + 1] = speed
+    -- 1.9.0: the health (see checks.healthOf; "-" while no health number is known), for the copy to take it.
+    local health = -1
+    if share.health then pcall(function() health = checks.healthOf(actor) end) end
+    values[#pose.fields + 2] = health >= 0 and tostring(health) or "-"
     return values
 end
--- Six values from 1.8.1, seven (with the speed) from 1.8.2.
+-- Six values from 1.8.1, seven (with the speed) from 1.8.2, eight (with the health) from 1.9.0.
 function pose.parse(text)
     local values = {}
     for value in text:gmatch("%S+") do values[#values + 1] = value end
@@ -825,6 +852,22 @@ function pose.apply(entry, wanted)
             local ok, err = pcall(function() actor.CharacterMovement.MaxWalkSpeed = target end)
             if not ok then pose.failed.speed = true; log("Copies cannot take the walking speed: " .. tostring(err)) end
             done[#done + 1] = "speed " .. target .. (ok and "" or " (failed)")
+        end
+    end
+    -- 1.9.0: the real fighter's health. Not in `done` (a pose change is logged, a hit is not); a death goes its own way.
+    local health = tonumber(wanted[#pose.fields + 2] or "")
+    local mine = tonumber(have[#pose.fields + 2] or "")
+    if share.health and health and mine and health > 0 and math.abs(health - mine) >= 1 and not pose.failed.health then
+        local ok, err = checks.setHealth(actor, health)
+        if ok then
+            rare("copyhealth:" .. tostring(entry.localName), 10, string.format("Copy %s takes the health of the other player's fighter: %d -> %d",
+                tostring(entry.localName), mine, health))
+        else
+            entry.healthFails = (entry.healthFails or 0) + 1
+            if entry.healthFails >= 3 then
+                pose.failed.health = true
+                log("Copies cannot take the health of the other player's fighters: " .. tostring(err))
+            end
         end
     end
     return done
@@ -1210,7 +1253,7 @@ local function watchTargets()
                                 gap = tostring(math.floor(math.sqrt((here.X - there.X) ^ 2 + (here.Y - there.Y) ^ 2) + 0.5))
                             end)
                             rare("copytarget:" .. value, 5, string.format("Target: copy %s stands %s units from the other player's fighter; pose here %s, there %s (%s)",
-                                value, gap, table.concat(pose.of(entry.actor), " "), entry.wantedPose or "?", table.concat(pose.labels, " ") .. " speed"))
+                                value, gap, table.concat(pose.of(entry.actor), " "), entry.wantedPose or "?", table.concat(pose.labels, " ") .. " speed health"))
                         end
                     end
                     if view.targetLogs >= limit then log("Target log limit reached on this map") end
@@ -1756,10 +1799,14 @@ end
 --   V <sequence> / X <sequence>        cutscenes playing in this game / skipped in it a moment ago
 --   Z <count> <kind>                   saves made in this game (logged on the other side)
 --   W <fighter> <enemy> <s|t>          host: its enemy is suspicious of (s) or after (t) a copy of player 2's fighter
+--   J <door> <opens>                   1.9.0: how often each placed door opened in this game (see story.watchDoors)
+--   U <changes> <0|1>                  1.9.0: tactical pauses set or lifted in this game, and whether it is paused now
 -- Replayed only what changed after the pairing: what the other game did before it is its own (logged, not replayed).
 local story = { settle = 10, copyDelay = 20, spawnsPerSnapshot = 8, deathScreens = 0, saves = 0, saveKind = "-", saveNames = nil, world = nil,
     sequences = {}, skips = {}, played = {}, fired = {}, triggerActors = {}, tries = {}, spotted = {}, keyNames = nil,
-    kinds = { ["Q "] = true, ["F "] = true, ["R "] = true, ["V "] = true, ["X "] = true, ["Z "] = true, ["W "] = true },
+    kinds = { ["Q "] = true, ["F "] = true, ["R "] = true, ["V "] = true, ["X "] = true, ["Z "] = true, ["W "] = true,
+        ["J "] = true, ["U "] = true },
+    doors = {}, doorWorld = nil, doorTicks = 0, paused = false, pauseCount = 0, pauseLogs = 0,
     triggerClasses = { BP_SaveTriggerBox_C = { "WasSave" }, BP_DialogueTrigger_C = { "WasPlay", "WasPlayedSeq" } } }
 
 -- A name that ends in a long number was given while playing (a spawned actor): it differs between the two games.
@@ -1942,6 +1989,7 @@ function story.watch()
     if story.world ~= view.worldKey then
         story.world, story.sequences, story.skips, story.played, story.fired, story.tries = view.worldKey, {}, {}, {}, {}, {}
         story.saveNames, story.spotted, story.firstScan = nil, {}, true
+        story.paused, story.pauseCount, story.pauseSeen, story.expectPause = false, 0, nil, nil
     end
     pcall(story.watchSequences, now)
     pcall(story.watchSaves)
@@ -1982,6 +2030,12 @@ function story.write(lines)
     for _, name in ipairs(story.playingNow(now)) do lines[#lines + 1] = "V " .. name end
     for name, at in pairs(story.skips) do if now - at <= 5 then lines[#lines + 1] = "X " .. name end end
     lines[#lines + 1] = "Z " .. story.saves .. " " .. story.saveKind
+    if share.doors and story.doorWorld == view.worldKey then
+        for name, door in pairs(story.doors) do
+            if door.opens > 0 then lines[#lines + 1] = "J " .. name .. " " .. door.opens end
+        end
+    end
+    if share.pause then lines[#lines + 1] = "U " .. story.pauseCount .. " " .. (story.paused and 1 or 0) end
     if role == "Host" and share.warn then
         for key, spot in pairs(story.spotted) do
             if now - spot.at <= 2 then lines[#lines + 1] = string.format("W %s %s %s", spot.fighter, spot.enemy, spot.kind)
@@ -2007,6 +2061,12 @@ function story.parse(line, peer)
     elseif first == "W " then
         local fighter, enemy, kind = line:match("^W (%S+) (%S+) ([st])")
         if fighter then peer.spotted[#peer.spotted + 1] = { fighter = fighter, enemy = enemy, kind = kind } end
+    elseif first == "J " then
+        local name, opens = line:match("^J (%S+) (%d+)")
+        if name then peer.doors[name] = tonumber(opens) end
+    elseif first == "U " then
+        local count, paused = line:match("^U (%d+) ([01])")
+        if count then peer.pauseCount, peer.paused = tonumber(count), paused == "1" end
     end
     return true
 end
@@ -2019,7 +2079,7 @@ function story.holdCopy(wantedPose, peerCutscene, paired)
     if peerCutscene then return "cutscene", "a cutscene plays there" end
     if paired < story.copyDelay then return "young", "its world was seen here " .. paired .. " s ago (mission intro), copies come after " .. story.copyDelay .. " s" end
 end
-function story.newPeer() return { quests = {}, triggers = {}, sequences = {}, skips = {}, spotted = {} } end
+function story.newPeer() return { quests = {}, triggers = {}, sequences = {}, skips = {}, spotted = {}, doors = {} } end
 
 function story.deadScreenHere()
     local screen
@@ -2061,7 +2121,9 @@ function story.read(peer, settled)
     local base = view.story
     if not base then
         -- Paired just now: what the other game did before is its own; only differences are logged.
-        base = { quests = {}, triggers = {}, sequences = {}, skips = {}, fails = peer.fails or 0, saves = peer.saves or 0 }
+        base = { quests = {}, triggers = {}, sequences = {}, skips = {}, fails = peer.fails or 0, saves = peer.saves or 0,
+            doors = {}, pauseCount = peer.pauseCount or 0 }
+        for name, opens in pairs(peer.doors) do base.doors[name] = opens end
         local keys, byKey = story.keepers()
         local differ = {}
         for key, quest in pairs(peer.quests) do
@@ -2175,6 +2237,23 @@ function story.read(peer, settled)
             end
         end
     end
+    -- Doors opened there since the pairing: opened here (see story.openDoor).
+    if share.doors then
+        for name, opens in pairs(peer.doors) do
+            if opens > (base.doors[name] or 0) and story.openDoor(name, now) then base.doors[name] = opens end
+        end
+    end
+    -- The tactical pause, set or lifted there: the same here.
+    if share.pause and peer.pauseCount and peer.pauseCount > base.pauseCount then
+        base.pauseCount = peer.pauseCount
+        if peer.paused ~= story.paused then
+            local ok, err = story.setPause(peer.paused)
+            log("The other game " .. (peer.paused and "set" or "lifted") .. " the tactical pause: "
+                .. (ok and ((peer.paused and "paused here too" or "lifted here too") .. (err and (" (" .. err .. ")") or ""))
+                    or ("failed here: " .. tostring(err))))
+            if ok and showEvent then showEvent(peer.paused and "Напарник поставил паузу" or "Напарник снял паузу") end
+        end
+    end
     -- Saves made there: logged, a save point is replayed above as a trigger.
     if peer.saves and peer.saves > base.saves then
         base.saves = peer.saves
@@ -2182,6 +2261,133 @@ function story.read(peer, settled)
             peer.saveKind == "quick" and ": a quick save is not repeated here (no way known yet)" or ""))
     end
 end
+
+-- Doors (1.9.0). Each game counts how often each of its placed doors opened (DoorState 1 -> 0; the game's
+-- EDoors_State_Enum: Open=0, Close=1, and a door closes by itself after its CloseTime, 4 s) and writes
+-- "J <door> <opens>". A door that opened there since the pairing opens here: Open(), then ForceOpenDoor() if it is
+-- still shut two seconds later. An opening replayed here is not counted (for three seconds after it), or the two
+-- games would open the door back and forth.
+function story.doorState(actor)
+    local ok, state = pcall(function() return actor.DoorState end)
+    return ok and tonumber(state) or nil
+end
+function story.findDoors()
+    local list = {}
+    for _, actor in ipairs(FindAllOf("Core_Gate_C") or {}) do
+        local name = actor:IsValid() and fname(actor)
+        if name then list[name] = actor end
+    end
+    if next(list) == nil then -- the world watch's objects with a DoorState (see watchWorldObjects)
+        for name, item in pairs(worldWatch.watched) do
+            if item.state and item.state.DoorState ~= nil and item.actor:IsValid() then list[name] = item.actor end
+        end
+    end
+    local added = {}
+    for name, actor in pairs(list) do
+        local door = story.doors[name]
+        if story.placed(name) and (not door or not door.actor:IsValid()) then
+            story.doors[name] = { actor = actor, opens = door and door.opens or 0, state = story.doorState(actor) }
+            added[#added + 1] = name
+        end
+    end
+    if #added > 0 then
+        table.sort(added)
+        log(string.format("Doors watched: %d new (%s)", #added, table.concat(added, ", "):sub(1, 800)))
+    end
+end
+function story.watchDoors()
+    if coopMode ~= "mirror" or not share.doors then return end
+    local now = os.time()
+    if story.doorWorld ~= view.worldKey then story.doorWorld, story.doors, story.doorTicks = view.worldKey, {}, 0 end
+    story.doorTicks = story.doorTicks + 1
+    if story.doorTicks % 20 == 1 then story.findDoors() end -- every 10 s
+    for name, door in pairs(story.doors) do
+        if door.actor:IsValid() then
+            local state = story.doorState(door.actor)
+            if door.state == 1 and state == 0 and not (door.remoteUntil and now <= door.remoteUntil) then
+                door.opens = door.opens + 1
+                log("Door " .. name .. " opened here (" .. door.opens .. ")")
+            end
+            if state ~= nil then door.state = state end
+            if door.forceAt and now >= door.forceAt then
+                door.forceAt = nil
+                if story.doorState(door.actor) == 1 then
+                    door.remoteUntil = now + 3
+                    local ok, err = pcall(function() door.actor:ForceOpenDoor() end)
+                    log("Door " .. name .. " stayed shut after Open(): ForceOpenDoor()" .. (ok and "" or (" failed: " .. tostring(err))))
+                end
+            end
+        end
+    end
+end
+-- Returns false while this game may not have found the door yet (the first 20 s of its world): tried again later.
+function story.openDoor(name, now)
+    local door = story.doors[name]
+    if not door or not door.actor:IsValid() then
+        if story.doorTicks < 40 then return false end
+        log("Door " .. name .. " was opened in the other game; there is no such door here")
+        return true
+    end
+    if story.doorState(door.actor) == 0 then
+        log("Door " .. name .. " was opened in the other game; it is open here already")
+        return true
+    end
+    door.remoteUntil = now + 3
+    local ok, err = pcall(function() door.actor:Open() end)
+    if ok then door.forceAt = now + 2
+    else ok = pcall(function() door.actor:ForceOpenDoor() end) end
+    log("Door " .. name .. " was opened in the other game: " .. (ok and "opened here too" or ("opening it here failed: " .. tostring(err))))
+    return true
+end
+
+-- The tactical pause (1.9.0). The controller (BP_PartisanController_C, see the header dump) keeps it in IsPause and
+-- sets it with SetPause(IsSet, IsForce); IsForce, IsForcePaused and IsPauseSetByMenu are the game's own pauses (a
+-- menu, a dialogue), which each game keeps to itself. IsPause is read four times a second: a pause set or lifted by
+-- the player is counted and written as "U <changes> <0|1>", and a newer change there is made here through the same
+-- SetPause. Such a change is expected for two seconds and not counted, or the two games would bounce it.
+function story.onPause(isSet, isForce)
+    if isForce then story.forceAt = os.time() end
+    if story.pauseLogs < 200 then
+        story.pauseLogs = story.pauseLogs + 1
+        log(string.format("Pause here: SetPause(IsSet=%s, IsForce=%s)%s", tostring(isSet), tostring(isForce),
+            story.applyingPause and " (from the other game)" or ""))
+    end
+end
+function story.watchPause()
+    if coopMode ~= "mirror" or not share.pause or story.applyingPause then return end
+    local controller = partisanController()
+    if not controller then return end
+    local now = os.time()
+    local paused, forced = nil, false
+    pcall(function() paused = controller.IsPause == true end)
+    pcall(function() forced = controller.IsForcePaused == true or controller.IsPauseSetByMenu == true end)
+    if paused == nil or paused == story.pauseSeen then return end
+    local first = story.pauseSeen == nil
+    story.pauseSeen = paused
+    local expected = story.expectPause
+    if expected and expected.state == paused and now <= expected.untilAt then
+        story.paused, story.expectPause = paused, nil
+        return
+    end
+    if first or forced or (story.forceAt and now - story.forceAt <= 1) or paused == story.paused then
+        if not first then log("Pause here " .. (paused and "set" or "lifted") .. " by the game itself (not shared)") end
+        return
+    end
+    story.paused, story.pauseCount = paused, story.pauseCount + 1
+    log("Pause here " .. (paused and "set" or "lifted") .. " by the player (" .. story.pauseCount .. ")")
+end
+function story.setPause(state)
+    local controller = partisanController()
+    if not controller then return false, "no player controller" end
+    story.expectPause, story.applyingPause = { state = state, untilAt = os.time() + 2 }, true
+    local ok, err = pcall(function() controller:SetPause(state, false) end)
+    story.applyingPause = nil
+    local now
+    pcall(function() now = controller.IsPause end)
+    if ok and now ~= nil and now ~= state then return true, "IsPause stays " .. tostring(now) .. " for now" end
+    return ok, err
+end
+gameHooks.onPause = story.onPause
 
 -- ------------------------------------------------------------ snapshot --
 -- The bridge carries ASCII only: bytes outside it (a Cyrillic letter in a class name) travel as %XX.
@@ -2696,7 +2902,7 @@ local function readPeerWorld()
             local entry = view.entries["peer:" .. name]
             if entry and entry.copy and not entry.killed and entry.actor:IsValid() then
                 local done = pose.apply(entry, wanted)
-                local text = table.concat(wanted, " ")
+                local text = table.concat(wanted, " ", 1, math.min(#wanted, #pose.fields + 1)) -- not the health
                 if entry.wantedPose ~= text and (entry.wantedPose or #done > 0) and (view.copyPoseLogs or 0) < 300 then
                     view.copyPoseLogs = (view.copyPoseLogs or 0) + 1
                     local changes = entry.wantedPose and pose.changes(pose.parse(entry.wantedPose), wanted) or table.concat(wanted, " ")
@@ -3229,33 +3435,46 @@ do
         if not checks.wanted then checks.wanted, checks.wantedAt = reason, os.time() + 3 end
     end
 
-    -- Health: the fighters keep it in a component (the scan shows one called Attributes), not in the character.
+    -- Health (1.9.0). The UE4SS header dump of the game (Ctrl+H, 7 December 2026) shows where it is: Core_Character
+    -- has the component Attributes (Comp_Health_C, a child of the game's native AttributesComponent), with
+    -- GetCurrentHealth(), SetCurrentHealth(float) and the attribute set Attributes (FAttributeSet: CurrentHealth, HP
+    -- the maximum, ...). 1.8.x read only the component's blueprint numbers and found VisualHealth, which is only the
+    -- health bar's share (1.0). CharacterStatus: Normal 0, NearDeath 1, Stable 2, Unconscious 3, Dead 4.
     function checks.healthOf(actor)
-        local class = className(actor)
-        local probe = checks.health[class]
-        if probe == nil then
-            probe = false
-            for _, part in ipairs({ "Attributes", "AttributesComponent", "AttributeComponent", "HealthComponent" }) do
-                local component
-                pcall(function() component = actor[part] end)
-                if not probe and validObject(component) then
-                    local fields = plainFields(component, { only = function(name) return name:find("health", 1, true) ~= nil or name == "hp" end })
-                    local list = {}
-                    for field, value in pairs(fields) do list[#list + 1] = field .. "=" .. value end
-                    table.sort(list)
-                    log("Health of " .. class .. ": component " .. part .. " (" .. table.concat(list, ", ") .. ")")
-                    for _, name in ipairs({ "CurrentHealth", "Health", "HP", "CurrentHP" }) do
-                        if not probe and fields[name] then probe = { part = part, field = name } end
-                    end
-                end
-            end
-            if not probe then log("Health of " .. class .. ": no health field found") end
-            checks.health[class] = probe
+        local component
+        pcall(function() component = actor.Attributes end)
+        if not validObject(component) then return -1 end
+        local value, how
+        if not checks.health.noCall then
+            local ok, result = pcall(function() return component:GetCurrentHealth() end)
+            if ok and type(result) == "number" then value, how = result, "Attributes:GetCurrentHealth()"
+            else checks.health.noCall = true; log("Health: Attributes:GetCurrentHealth() cannot be called: " .. tostring(result)) end
         end
-        if not probe then return -1 end
-        local value
-        pcall(function() value = actor[probe.part][probe.field] end)
+        if value == nil then
+            pcall(function() value = component.Attributes.CurrentHealth end)
+            how = "Attributes.Attributes.CurrentHealth"
+        end
+        local class = className(actor)
+        if not checks.health[class] then
+            checks.health[class] = true
+            local maximum, status = "?", "?"
+            pcall(function() maximum = tostring(component.Attributes.HP) end)
+            pcall(function() status = tostring(component.CharacterStatus) end)
+            log(string.format("Health of %s: %s = %s (maximum %s, CharacterStatus %s)", class, how, tostring(value), maximum, status))
+        end
         return type(value) == "number" and math.floor(value + 0.5) or -1
+    end
+    -- A copy takes the real fighter's health: the game's SetCurrentHealth (it updates the health bar), and if that
+    -- did not take, the attribute set's CurrentHealth itself.
+    function checks.setHealth(actor, value)
+        local component
+        pcall(function() component = actor.Attributes end)
+        if not validObject(component) then return false, "no Attributes component" end
+        local ok, err = pcall(function() component:SetCurrentHealth(value) end)
+        if ok and math.abs(checks.healthOf(actor) - value) < 1 then return true end
+        local wrote, why = pcall(function() component.Attributes.CurrentHealth = value end)
+        if wrote and math.abs(checks.healthOf(actor) - value) < 1 then return true end
+        return false, "SetCurrentHealth: " .. (ok and "no effect" or tostring(err)) .. "; CurrentHealth: " .. (wrote and "no effect" or tostring(why))
     end
 
     local function fighters()
@@ -3528,6 +3747,14 @@ local function worldLoop()
         ok, err = pcall(story.watchSpotted)
         if not ok then rare("spotted", 30, "Spotted watch: " .. tostring(err)) end
     end
+    if worldLoopTicks % 5 == 3 then
+        ok, err = pcall(story.watchPause)
+        if not ok then rare("pause", 30, "Pause watch: " .. tostring(err)) end
+    end
+    if worldLoopTicks % 10 == 9 then
+        ok, err = pcall(story.watchDoors)
+        if not ok then rare("doors", 30, "Door watch: " .. tostring(err)) end
+    end
     if worldLoopTicks % 4 == 2 then
         ok, err = pcall(fog.tick)
         if not ok then rare("fog", 30, "Fog of war: " .. tostring(err)) end
@@ -3540,7 +3767,7 @@ end
 
 -- ------------------------------------------------------------------ HUD --
 -- A small text panel in the top-left corner: player count, fighters, hints and the latest event.
--- Built from plain UMG classes at runtime, so it needs no game assets. Ctrl+H hides or shows it.
+-- Built from plain UMG classes at runtime, so it needs no game assets. F8 hides or shows it.
 local hud = { enabled = true, broken = false, widget = nil, text = nil, serial = 0, shown = nil }
 local events = { text = nil, untilTick = 0, tick = 0 }
 local presenceSeen = nil
@@ -4108,7 +4335,7 @@ if role == "Host" then
         if not ok then log(tostring(err)) end
     end)
     LoopInGameThreadWithDelay(50, worldLoop)
-    log("Loaded 1.8.3 (" .. coopMode .. "). " .. (shared.handsOver() and "F5 hands the selected fighters to player 2 (up to 6). F6 takes them back."
+    log("Loaded 1.9.0 (" .. coopMode .. "). " .. (shared.handsOver() and "F5 hands the selected fighters to player 2 (up to 6). F6 takes them back."
         or "Each player leads their own squad; F5 and F6 are left to the game (F5 is its quick save)."))
 elseif role == "Client" then
     bindControl(controls.move, function() moveToCursor(false) end)
@@ -4137,7 +4364,7 @@ elseif role == "Client" then
         if not ok then log(tostring(err)) end
     end)
     LoopInGameThreadWithDelay(50, worldLoop)
-    log("Loaded 1.8.3 (" .. coopMode .. "). " .. (shared.handsOver() and "Right click sends handed-over fighters to the cursor, Shift+right click adds to the route, 1..6 pick fighters, 0 picks all, Delete stops."
+    log("Loaded 1.9.0 (" .. coopMode .. "). " .. (shared.handsOver() and "Right click sends handed-over fighters to the cursor, Shift+right click adds to the route, 1..6 pick fighters, 0 picks all, Delete stops."
         or "Each player leads their own squad with the game's own controls."))
 else
     error("Unknown second-fighter role")
